@@ -9,6 +9,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+criterion = { version = "0.8", default-features = false }
 csv = "1.4"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde_json = "1.0"
