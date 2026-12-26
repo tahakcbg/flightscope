@@ -1,0 +1,604 @@
+use std::fmt::Write;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use flightscope::recording::{Preset, Session};
+use flightscope::{Action, FlightScope};
+use flightscope_core::{GapThreshold, JobControl, SAMPLE_FLIGHT, TimeWindow, open};
+
+type App = Harness<'static, FlightScope>;
+
+const HEADER: &str = "time_ms,east_m,north_m,altitude_m,speed_mps\n";
+
+fn empty_app() -> App {
+    Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .with_step_dt(0.1)
+        .allow_missing_glyphs()
+        .build_eframe(|cc| FlightScope::new(cc))
+}
+
+fn settle(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        app.step();
+        if !app.state().is_busy() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "background work did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.run_steps(3);
+}
+
+fn sample_app() -> App {
+    let mut app = empty_app();
+    app.step();
+    app.get_by_label("Use sample flight").click();
+    app.run_steps(2);
+    settle(&mut app);
+    app
+}
+
+fn open_file(app: &mut App, path: &Path) {
+    let ctx = app.ctx.clone();
+    app.state_mut().open_path(&ctx, path.to_owned());
+    settle(app);
+}
+
+fn session(app: &App) -> &Session {
+    app.state().session().expect("a recording is open")
+}
+
+fn cursor(app: &App) -> i64 {
+    session(app).cursor_ms()
+}
+
+fn perform(app: &mut App, action: Action) {
+    app.state_mut().queue(action);
+    app.run_steps(3);
+}
+
+fn press(app: &mut App, modifiers: Modifiers, key: Key) {
+    app.key_press_modifiers(modifiers, key);
+    app.run_steps(3);
+}
+
+fn click(app: &mut App, label: &str) {
+    app.get_by_label(label).click();
+    app.run_steps(4);
+}
+
+fn area(app: &App, label: &str) -> Rect {
+    app.get_by_label(label).rect()
+}
+
+fn drag(app: &mut App, from: Pos2, to: Pos2, modifiers: Modifiers) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    app.event(egui::Event::ModifiersChanged(modifiers));
+    app.event(egui::Event::PointerMoved(from));
+    app.step();
+    app.event(button(from, true));
+    app.step();
+    for step in 1..=4 {
+        let position = from + (to - from) * (step as f32 / 4.0);
+        app.event(egui::Event::PointerMoved(position));
+        app.step();
+    }
+    app.event(button(to, false));
+    app.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    app.run_steps(3);
+}
+
+fn time_position(app: &App, label: &str, time_ms: i64) -> Pos2 {
+    let inset = if label.starts_with("Time cursor") {
+        8.0
+    } else {
+        0.0
+    };
+    let rect = area(app, label).shrink2(vec2(inset, 0.0));
+    let (first, last) = session(app).recording.log().bounds().unwrap();
+    let share = (time_ms - first) as f32 / (last - first) as f32;
+    pos2(rect.left() + rect.width() * share, rect.center().y)
+}
+
+const TIMELINE: &str = "Time cursor, seconds from start";
+
+fn write_log(folder: &Path, name: &str, rows: impl Iterator<Item = (i64, f64)>) -> PathBuf {
+    let mut csv = HEADER.to_owned();
+    for (time, altitude) in rows {
+        writeln!(
+            csv,
+            "{time},{},{},{altitude},1",
+            (time as f64 * 0.01).clamp(-1e9, 1e9),
+            altitude * 0.5
+        )
+        .unwrap();
+    }
+    let path = folder.join(name);
+    fs::write(&path, csv).unwrap();
+    path
+}
+
+#[test]
+fn a_reviewer_finds_the_gap_and_the_first_recovered_sample() {
+    let mut app = sample_app();
+    app.get_by_label("Reading: Observed");
+    let target = time_position(&app, TIMELINE, 22_500);
+    drag(&mut app, target - vec2(200.0, 0.0), target, Modifiers::NONE);
+    assert!((cursor(&app) - 22_500).abs() < 60, "{}", cursor(&app));
+    app.get_by_label("Reading: No data");
+    app.get_by_label("Recorded at 00:20.000");
+    assert_eq!(app.get_all_by_label("Altitude — m").count(), 1);
+    assert_eq!(app.get_all_by_label("Altitude 58.0718 m").count(), 1);
+
+    click(&mut app, "First recovered");
+    assert_eq!(cursor(&app), 25_000);
+    app.get_by_label("Reading: Observed");
+
+    press(&mut app, Modifiers::NONE, Key::ArrowLeft);
+    assert_eq!(cursor(&app), 20_000);
+    press(&mut app, Modifiers::NONE, Key::G);
+    assert_eq!(cursor(&app), 22_500);
+    click(&mut app, "Last valid");
+    assert_eq!(cursor(&app), 20_000);
+}
+
+#[test]
+fn estimated_readings_are_labelled() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(35_050));
+    app.get_by_label("Reading: Estimated");
+    app.get_by_label_contains("Linear estimate between samples at 00:35.000");
+}
+
+#[test]
+fn transport_controls_move_the_cursor() {
+    let mut app = sample_app();
+    click(&mut app, "Next sample");
+    assert_eq!(cursor(&app), 100);
+    click(&mut app, "Previous sample");
+    assert_eq!(cursor(&app), 0);
+    click(&mut app, "Go to end");
+    assert_eq!(cursor(&app), 60_000);
+    click(&mut app, "Previous gap");
+    assert_eq!(cursor(&app), 22_500);
+    click(&mut app, "Go to start");
+    assert_eq!(cursor(&app), 0);
+    click(&mut app, "Next gap");
+    assert_eq!(cursor(&app), 22_500);
+
+    press(&mut app, Modifiers::NONE, Key::End);
+    assert_eq!(cursor(&app), 60_000);
+    press(&mut app, Modifiers::SHIFT, Key::G);
+    assert_eq!(cursor(&app), 22_500);
+    press(&mut app, Modifiers::SHIFT, Key::ArrowRight);
+    assert_eq!(cursor(&app), 23_500);
+    press(&mut app, Modifiers::NONE, Key::L);
+    assert_eq!(cursor(&app), 20_000);
+    press(&mut app, Modifiers::NONE, Key::Home);
+    assert_eq!(cursor(&app), 0);
+}
+
+#[test]
+fn playback_follows_recorded_time_through_the_gap() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(19_900));
+    click(&mut app, "Play");
+    let started = cursor(&app);
+    app.run_steps(10);
+    assert_eq!(cursor(&app) - started, 1_000);
+    app.get_by_label("Reading: No data");
+    press(&mut app, Modifiers::NONE, Key::CloseBracket);
+    assert_eq!(session(&app).playback.speed(), 2.0);
+    let started = cursor(&app);
+    app.run_steps(10);
+    assert_eq!(cursor(&app) - started, 2_000);
+    press(&mut app, Modifiers::NONE, Key::Space);
+    let paused = cursor(&app);
+    app.run_steps(10);
+    assert_eq!(cursor(&app), paused);
+    app.get_by_label("Play");
+}
+
+#[test]
+fn the_speed_menu_sets_the_rate() {
+    let mut app = sample_app();
+    app.get_by_role(egui::accesskit::Role::ComboBox).click();
+    app.run_steps(4);
+    click(&mut app, "10×");
+    assert_eq!(session(&app).playback.speed(), 10.0);
+}
+
+#[test]
+fn plots_seek_select_zoom_and_pan() {
+    let mut app = sample_app();
+    let target = time_position(&app, "Altitude plot", 40_000);
+    drag(&mut app, target - vec2(50.0, 0.0), target, Modifiers::NONE);
+    assert!((cursor(&app) - 40_000).abs() < 100, "{}", cursor(&app));
+
+    let from = time_position(&app, "Horizontal speed plot", 10_000);
+    let to = time_position(&app, "Horizontal speed plot", 30_000);
+    let before = cursor(&app);
+    drag(&mut app, to, from, Modifiers::SHIFT);
+    let (start, end) = session(&app).selection.unwrap();
+    assert!(
+        (start - 10_000).abs() < 100 && (end - 30_000).abs() < 100,
+        "{start} {end}"
+    );
+    assert_eq!(cursor(&app), before);
+
+    click(&mut app, "Zoom to");
+    let window = session(&app).window;
+    assert_eq!(
+        window,
+        TimeWindow {
+            start_ms: start,
+            end_ms: end
+        }
+    );
+    click(&mut app, "Show all");
+    assert_eq!(session(&app).window, session(&app).full);
+    click(&mut app, "Clear");
+    assert_eq!(session(&app).selection, None);
+
+    let center = area(&app, "Altitude plot").center();
+    let anchor = 30_000;
+    app.hover_at(center);
+    app.step();
+    let wheel = |delta| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    };
+    app.event(wheel(vec2(0.0, 300.0)));
+    app.run_steps(20);
+    let window = session(&app).window;
+    assert!(window.span_ms() < 30_000, "{window:?}");
+    assert!(window.start_ms < anchor && anchor < window.end_ms);
+    assert_eq!(cursor(&app), before);
+    app.event(wheel(vec2(-200.0, 0.0)));
+    app.run_steps(20);
+    assert!(session(&app).window.start_ms > window.start_ms);
+    press(&mut app, Modifiers::NONE, Key::F);
+    assert_eq!(session(&app).window, session(&app).full);
+}
+
+#[test]
+fn interval_keys_mark_both_ends() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(5_000));
+    press(&mut app, Modifiers::NONE, Key::I);
+    assert_eq!(session(&app).selection, Some((5_000, 60_000)));
+    perform(&mut app, Action::Seek(9_000));
+    press(&mut app, Modifiers::NONE, Key::O);
+    assert_eq!(session(&app).selection, Some((5_000, 9_000)));
+    app.get_by_label("Samples 41");
+    perform(&mut app, Action::Seek(3_000));
+    click(&mut app, "Set end");
+    assert_eq!(session(&app).selection, Some((3_000, 3_000)));
+    click(&mut app, "Set start");
+    press(&mut app, Modifiers::NONE, Key::Escape);
+    assert_eq!(session(&app).selection, None);
+}
+
+#[test]
+fn camera_controls_leave_time_alone() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(35_050));
+    let window = session(&app).window;
+    let home = session(&app).camera;
+    let view = area(&app, "3D trajectory");
+
+    drag(
+        &mut app,
+        view.center(),
+        view.center() + vec2(80.0, 30.0),
+        Modifiers::NONE,
+    );
+    let orbited = session(&app).camera;
+    assert_ne!(orbited, home);
+    drag(
+        &mut app,
+        view.center(),
+        view.center() + vec2(80.0, 30.0),
+        Modifiers::SHIFT,
+    );
+    assert_ne!(session(&app).camera, orbited);
+    for key in [Key::W, Key::A, Key::S, Key::D, Key::Q, Key::E] {
+        let before = session(&app).camera;
+        press(&mut app, Modifiers::NONE, key);
+        assert_ne!(session(&app).camera, before, "{key:?}");
+    }
+    click(&mut app, "Reset view");
+    assert_eq!(session(&app).camera, home);
+    press(&mut app, Modifiers::NONE, Key::T);
+    assert_eq!(session(&app).preset(), Some(Preset::TopDown));
+    click(&mut app, "Top down");
+    assert_eq!(session(&app).preset(), Some(Preset::Overview));
+    press(&mut app, Modifiers::NONE, Key::Num0);
+
+    assert_eq!(cursor(&app), 35_050);
+    assert_eq!(session(&app).window, window);
+}
+
+#[test]
+fn clicking_the_route_seeks_to_a_recorded_sample() {
+    let mut app = sample_app();
+    let view = area(&app, "3D trajectory");
+    let index = 120;
+    let [x, y, z, _] = session(&app).recording.route.points()[index];
+    let projected = session(&app)
+        .camera
+        .project(glam::Vec3::new(x, y, z), session(&app).viewport())
+        .unwrap();
+    let target = view.min + vec2(projected.position.x, projected.position.y);
+    app.hover_at(target);
+    app.run_steps(3);
+    let expected = session(&app).recording.log().times()[index];
+    let hovered = session(&app).hover_ms.unwrap();
+    assert!((hovered - expected).abs() <= 100, "{hovered}");
+    app.drag_at(target);
+    app.step();
+    app.drop_at(target);
+    app.run_steps(4);
+    assert!((cursor(&app) - expected).abs() <= 100, "{}", cursor(&app));
+}
+
+#[test]
+fn events_jump_to_their_time() {
+    let mut app = sample_app();
+    click(&mut app, "Gap at 00:20.000, 5.000 s");
+    assert_eq!(cursor(&app), 22_500);
+    app.key_press(Key::Escape);
+    click(
+        &mut app,
+        "Duplicate at 00:10.000, line 103 repeats line 102",
+    );
+    assert_eq!(cursor(&app), 10_000);
+    click(&mut app, "Out of order at 00:35.000, line 305");
+    assert_eq!(cursor(&app), 35_000);
+}
+
+#[test]
+fn changing_the_gap_threshold_keeps_the_view() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(22_500));
+    perform(&mut app, Action::Frame(Preset::TopDown));
+    let camera = session(&app).camera;
+    perform(
+        &mut app,
+        Action::SetThreshold(GapThreshold::from_millis(5_000).unwrap()),
+    );
+    settle(&mut app);
+    assert_eq!(session(&app).flight().gap_count(), 0);
+    assert_eq!(cursor(&app), 22_500);
+    assert_eq!(session(&app).camera, camera);
+    app.get_by_label("Reading: Estimated");
+    perform(&mut app, Action::SetThreshold(GapThreshold::default()));
+    settle(&mut app);
+    app.get_by_label("Reading: No data");
+}
+
+#[test]
+fn the_exported_interval_matches_the_selection() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("interval.csv");
+    let mut app = sample_app();
+    perform(&mut app, Action::Select(18_000, 27_000));
+    let ctx = app.ctx.clone();
+    app.state_mut().export_to(&ctx, path.clone());
+    settle(&mut app);
+    assert!(
+        app.state()
+            .notice()
+            .unwrap()
+            .starts_with("Exported 42 samples")
+    );
+    let exported = open(&path, &JobControl::default()).unwrap();
+    assert_eq!(exported.bounds(), Some((18_000, 27_000)));
+    click(&mut app, "Dismiss");
+    assert_eq!(app.state().notice(), None);
+}
+
+#[test]
+fn a_bad_file_leaves_the_open_recording_in_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("broken.csv");
+    fs::write(&path, format!("{HEADER}0,1,2,3\n")).unwrap();
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(12_300));
+    open_file(&mut app, &path);
+    assert!(
+        app.state()
+            .notice()
+            .unwrap()
+            .contains("Line 2 is truncated")
+    );
+    assert_eq!(cursor(&app), 12_300);
+    assert_eq!(session(&app).recording.name, "Sample flight");
+}
+
+#[test]
+fn escape_cancels_an_import() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = write_log(
+        folder.path(),
+        "long.csv",
+        (0..400_000).map(|i| (i * 100, 1.0)),
+    );
+    let mut app = sample_app();
+    let ctx = app.ctx.clone();
+    app.state_mut().open_path(&ctx, path);
+    app.key_press(Key::Escape);
+    app.run_steps(2);
+    assert_eq!(app.state().notice(), Some("Import cancelled."));
+    assert!(!app.state().is_busy());
+    std::thread::sleep(Duration::from_millis(50));
+    app.run_steps(5);
+    assert_eq!(session(&app).recording.name, "Sample flight");
+}
+
+#[test]
+fn a_superseded_import_never_appears() {
+    let folder = tempfile::tempdir().unwrap();
+    let slow = write_log(
+        folder.path(),
+        "slow.csv",
+        (0..400_000).map(|i| (i * 100, 1.0)),
+    );
+    let quick = write_log(folder.path(), "quick.csv", (0..10).map(|i| (i * 100, 1.0)));
+    let mut app = sample_app();
+    let ctx = app.ctx.clone();
+    app.state_mut().open_path(&ctx, slow);
+    app.step();
+    app.state_mut().open_path(&ctx, quick);
+    settle(&mut app);
+    for _ in 0..50 {
+        assert_eq!(session(&app).recording.name, "quick.csv");
+        app.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn replacing_a_recording_releases_the_previous_one() {
+    let mut app = sample_app();
+    let previous = Arc::downgrade(&session(&app).recording);
+    let ctx = app.ctx.clone();
+    app.state_mut().open_sample(&ctx);
+    settle(&mut app);
+    assert!(previous.upgrade().is_none());
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
+
+#[test]
+fn dropping_a_file_opens_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder
+        .path()
+        .join("uçuş 飛行 with a rather long name for the toolbar.csv");
+    fs::write(&path, SAMPLE_FLIGHT).unwrap();
+    let mut app = empty_app();
+    app.input_mut()
+        .dropped_files
+        .push(Arc::new(Dropped(path.clone())));
+    app.step();
+    settle(&mut app);
+    assert_eq!(session(&app).recording.log().source(), Some(path.as_path()));
+}
+
+#[test]
+fn unusual_recordings_open_at_every_size() {
+    let folder = tempfile::tempdir().unwrap();
+    let logs = [
+        write_log(folder.path(), "header.csv", std::iter::empty()),
+        write_log(folder.path(), "one.csv", std::iter::once((42, -3.0))),
+        write_log(
+            folder.path(),
+            "still.csv",
+            (0..500).map(|_| 0).map(|_| (0, 5.0)),
+        ),
+        write_log(folder.path(), "level.csv", (0..500).map(|i| (i * 100, 5.0))),
+        write_log(
+            folder.path(),
+            "below.csv",
+            (0..500).map(|i| (i * 100, -500.0 - i as f64)),
+        ),
+        write_log(
+            folder.path(),
+            "reversed.csv",
+            (0..500).rev().map(|i| (i * 100, i as f64)),
+        ),
+        write_log(
+            folder.path(),
+            "sparse.csv",
+            (0..5_000).map(|i| (i * 1_000, i as f64 % 9.0)),
+        ),
+        write_log(
+            folder.path(),
+            "extreme.csv",
+            [i64::MIN, -1, 0, i64::MAX]
+                .into_iter()
+                .map(|time| (time, 1.0)),
+        ),
+    ];
+    let mut app = empty_app();
+    for path in &logs {
+        open_file(&mut app, path);
+        assert_eq!(app.state().notice(), None, "{}", path.display());
+        for size in [vec2(1920.0, 1080.0), vec2(960.0, 640.0), vec2(240.0, 200.0)] {
+            app.set_size(size);
+            app.run_steps(2);
+            for key in [Key::G, Key::ArrowRight, Key::Plus, Key::T, Key::End, Key::F] {
+                press(&mut app, Modifiers::NONE, key);
+            }
+        }
+        app.set_size(Vec2::new(1440.0, 900.0));
+    }
+}
+
+#[test]
+fn an_empty_log_says_so() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = write_log(folder.path(), "header.csv", std::iter::empty());
+    let mut app = empty_app();
+    open_file(&mut app, &path);
+    app.get_by_label("This log has a header and no samples. Open another file.");
+    assert!(app.query_by_label("Play").is_none());
+}
+
+#[test]
+fn the_shortcut_list_opens_and_closes() {
+    let mut app = sample_app();
+    click(&mut app, "Shortcuts");
+    app.get_by_label("Keyboard shortcuts");
+    press(&mut app, Modifiers::NONE, Key::Escape);
+    assert!(app.query_by_label("Keyboard shortcuts").is_none());
+    press(&mut app, Modifiers::NONE, Key::F1);
+    click(&mut app, "Close");
+    assert!(app.query_by_label("Keyboard shortcuts").is_none());
+}
+
+#[test]
+fn a_focused_button_takes_the_space_key() {
+    let mut app = sample_app();
+    app.get_by_label("Next sample").focus();
+    app.run_steps(2);
+    app.key_press(Key::Space);
+    app.run_steps(3);
+    assert_eq!(cursor(&app), 100);
+    assert!(!session(&app).playback.is_playing());
+}
+
+#[test]
+fn an_idle_window_requests_no_frames() {
+    let mut app = sample_app();
+    app.remove_cursor();
+    app.run();
+    assert!(app.run() <= 2);
+}

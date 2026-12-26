@@ -7,13 +7,17 @@ publish.workspace = true
 
 [dependencies]
 bytemuck = "1.25"
+clap.workspace = true
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "system_fonts", "wayland", "wgpu", "x11"] }
 flightscope-core.workspace = true
 glam = "0.34"
+pollster = "1.0"
+rfd = "0.18"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu"] }
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

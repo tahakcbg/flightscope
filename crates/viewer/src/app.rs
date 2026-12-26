@@ -1,0 +1,886 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Align, CentralPanel, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, Stroke, Ui,
+};
+use flightscope_core::{
+    ExportError, ExportSummary, GapThreshold, ImportError, Reading, TimeWindow, export_interval,
+};
+
+use crate::charts::Charts;
+use crate::jobs::{Job, Progress};
+use crate::recording::{CameraMove, Preset, Recording, SAMPLE_NAME, Session};
+use crate::scene::{SceneRenderer, SceneView};
+use crate::theme;
+use crate::time_axis::{full_window, panned, revealing, zoomed};
+use crate::timeline::Timeline;
+use crate::{format, inspector, toolbar, viewport};
+
+const INSPECTOR_WIDTH: f32 = 304.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    ChooseFile,
+    OpenSample,
+    ChooseExport,
+    Cancel,
+    ToggleHelp,
+    TogglePlayback,
+    SetSpeed(f64),
+    StepSpeed { faster: bool },
+    Seek(i64),
+    Reveal(i64),
+    StepSample(i32),
+    StepSecond(i32),
+    GoToStart,
+    GoToEnd,
+    PreviousGap,
+    NextGap,
+    LastValid,
+    FirstRecovered,
+    MarkStart,
+    MarkEnd,
+    Select(i64, i64),
+    ClearSelection,
+    ZoomToSelection,
+    ZoomTime { anchor_ms: i64, factor: f64 },
+    ZoomTimeAtCursor(f64),
+    PanTime(f64),
+    ShowAll,
+    Frame(Preset),
+    MoveCamera(CameraMove),
+    SetThreshold(GapThreshold),
+}
+
+pub struct Activity {
+    pub label: String,
+    pub share: Option<f32>,
+}
+
+struct Import {
+    label: String,
+    total_bytes: Option<u64>,
+    job: Job<Result<Recording, ImportError>>,
+}
+
+struct ExportRequest {
+    recording: Arc<Recording>,
+    interval: (i64, i64),
+}
+
+impl ExportRequest {
+    fn new(session: &Session) -> Self {
+        Self {
+            recording: Arc::clone(&session.recording),
+            interval: session.export_range(),
+        }
+    }
+}
+
+enum Dialog {
+    Open(Job<Option<PathBuf>>),
+    Export(ExportRequest, Job<Option<PathBuf>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Error,
+    Info,
+}
+
+struct Notice {
+    tone: Tone,
+    text: String,
+}
+
+pub struct FlightScope {
+    session: Option<Session>,
+    generation: u64,
+    threshold: GapThreshold,
+    threshold_draft: u64,
+    renderer: Option<SceneRenderer>,
+    route_error: Option<String>,
+    import: Option<Import>,
+    reindex: Option<Job<Recording>>,
+    export: Option<Job<Result<ExportSummary, ExportError>>>,
+    dialog: Option<Dialog>,
+    notice: Option<Notice>,
+    help_open: bool,
+    charts: Charts,
+    timeline: Timeline,
+    previous_time: Option<f64>,
+    actions: VecDeque<Action>,
+}
+
+impl FlightScope {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let threshold = GapThreshold::default();
+        Self {
+            session: None,
+            generation: 0,
+            threshold,
+            threshold_draft: threshold.as_millis(),
+            renderer: cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|state| SceneRenderer::new(&state.device)),
+            route_error: None,
+            import: None,
+            reindex: None,
+            export: None,
+            dialog: None,
+            notice: None,
+            help_open: false,
+            charts: Charts::default(),
+            timeline: Timeline::default(),
+            previous_time: None,
+            actions: VecDeque::new(),
+        }
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|notice| notice.text.as_str())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.import.is_some() || self.reindex.is_some() || self.export.is_some()
+    }
+
+    pub fn queue(&mut self, action: Action) {
+        self.actions.push_back(action);
+    }
+
+    pub fn open_sample(&mut self, ctx: &egui::Context) {
+        self.start_import(ctx, None);
+    }
+
+    pub fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.start_import(ctx, Some(path));
+    }
+
+    fn start_import(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        let label = match &path {
+            Some(path) => format!(
+                "Reading {}",
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            ),
+            None => format!("Reading {SAMPLE_NAME}"),
+        };
+        let total_bytes = path
+            .as_ref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|metadata| metadata.len());
+        let threshold = self.threshold;
+        self.import = None;
+        self.notice = None;
+        let job = Job::spawn(ctx, "import", move |control| {
+            Recording::load(path.as_deref(), threshold, control)
+        });
+        match job {
+            Ok(job) => {
+                self.import = Some(Import {
+                    label,
+                    total_bytes,
+                    job,
+                });
+            }
+            Err(error) => self.report_error(format!("Cannot start the import: {error}.")),
+        }
+    }
+
+    pub fn export_to(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if let Some(session) = &self.session {
+            self.start_export(ctx, ExportRequest::new(session), path);
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, request: ExportRequest, path: PathBuf) {
+        let job = Job::spawn(ctx, "export", move |control| {
+            export_interval(request.recording.log(), request.interval, &path, control)
+        });
+        match job {
+            Ok(job) => {
+                self.notice = None;
+                self.export = Some(job);
+            }
+            Err(error) => self.report_error(format!("Cannot start the export: {error}.")),
+        }
+    }
+
+    fn start_reindex(&mut self, ctx: &egui::Context) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let recording = Arc::clone(&session.recording);
+        let threshold = self.threshold;
+        match Job::spawn(ctx, "reindex", move |_| recording.with_threshold(threshold)) {
+            Ok(job) => self.reindex = Some(job),
+            Err(error) => self.report_error(format!("Cannot rebuild the index: {error}.")),
+        }
+    }
+
+    fn report_error(&mut self, text: String) {
+        self.notice = Some(Notice {
+            tone: Tone::Error,
+            text,
+        });
+    }
+
+    fn poll_jobs(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some(import) = self.import.take() {
+            match import.job.poll() {
+                Progress::Running => {
+                    ctx.request_repaint_after_secs(0.05);
+                    self.import = Some(import);
+                }
+                Progress::Finished(Ok(recording)) => self.adopt(ctx, frame, recording),
+                Progress::Finished(Err(error)) => self.report_error(error.to_string()),
+                Progress::Crashed => {
+                    self.report_error(
+                        "The import stopped unexpectedly. Open the file again.".into(),
+                    );
+                }
+            }
+        }
+        if let Some(job) = self.reindex.take() {
+            match job.poll() {
+                Progress::Running => self.reindex = Some(job),
+                Progress::Finished(recording) => {
+                    self.generation += 1;
+                    if let Some(session) = &mut self.session {
+                        session.recording = Arc::new(recording);
+                        session.generation = self.generation;
+                    }
+                    self.upload_route(frame);
+                }
+                Progress::Crashed => {
+                    self.report_error("The gap index could not be rebuilt.".into());
+                }
+            }
+        }
+        if let Some(job) = self.export.take() {
+            match job.poll() {
+                Progress::Running => self.export = Some(job),
+                Progress::Finished(Ok(summary)) => {
+                    self.notice = Some(Notice {
+                        tone: Tone::Info,
+                        text: format!(
+                            "Exported {} samples to {}",
+                            format::count(summary.rows as u64),
+                            summary.path.display()
+                        ),
+                    });
+                }
+                Progress::Finished(Err(error)) => self.report_error(error.to_string()),
+                Progress::Crashed => {
+                    self.report_error(
+                        "The export stopped unexpectedly. No file was replaced.".into(),
+                    );
+                }
+            }
+        }
+        self.poll_dialog(ctx);
+    }
+
+    fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        let (Dialog::Open(job) | Dialog::Export(_, job)) = &dialog;
+        match job.poll() {
+            Progress::Running => self.dialog = Some(dialog),
+            Progress::Finished(Some(path)) => match dialog {
+                Dialog::Open(_) => self.open_path(ctx, path),
+                Dialog::Export(request, _) => self.start_export(ctx, request, path),
+            },
+            Progress::Finished(None) => {}
+            Progress::Crashed => self.report_error("The file dialog closed unexpectedly.".into()),
+        }
+    }
+
+    fn adopt(&mut self, ctx: &egui::Context, frame: &eframe::Frame, recording: Recording) {
+        self.reindex = None;
+        self.generation += 1;
+        let title = format!("{} - FlightScope", recording.name);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        let stale_threshold = recording.flight.threshold() != self.threshold;
+        self.session = Some(Session::new(recording, self.generation));
+        self.upload_route(frame);
+        if stale_threshold {
+            self.start_reindex(ctx);
+        }
+    }
+
+    fn upload_route(&mut self, frame: &eframe::Frame) {
+        let (Some(renderer), Some(state), Some(session)) =
+            (&mut self.renderer, frame.wgpu_render_state(), &self.session)
+        else {
+            return;
+        };
+        self.route_error = renderer
+            .upload(&state.device, &state.queue, &session.recording.route)
+            .err()
+            .map(|error| error.to_string());
+    }
+
+    fn choose_file(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let chosen = rfd::AsyncFileDialog::new()
+            .add_filter("Telemetry CSV", &["csv"])
+            .pick_file();
+        let job = Job::spawn(ctx, "open dialog", move |_| {
+            pollster::block_on(chosen).map(|file| file.path().to_owned())
+        });
+        match job {
+            Ok(job) => self.dialog = Some(Dialog::Open(job)),
+            Err(error) => self.report_error(format!("Cannot show the file dialog: {error}.")),
+        }
+    }
+
+    fn choose_export(&mut self, ctx: &egui::Context) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.dialog.is_some() || self.export.is_some() || session.recording.log().is_empty() {
+            return;
+        }
+        let stem = session.recording.name.trim_end_matches(".csv");
+        let request = ExportRequest::new(session);
+        let (start, end) = request.interval;
+        let chosen = rfd::AsyncFileDialog::new()
+            .add_filter("Telemetry CSV", &["csv"])
+            .set_file_name(format!("{stem} {start}-{end} ms.csv"))
+            .save_file();
+        let job = Job::spawn(ctx, "export dialog", move |_| {
+            pollster::block_on(chosen).map(|file| file.path().to_owned())
+        });
+        match job {
+            Ok(job) => self.dialog = Some(Dialog::Export(request, job)),
+            Err(error) => self.report_error(format!("Cannot show the file dialog: {error}.")),
+        }
+    }
+
+    fn activity(&self) -> Option<Activity> {
+        if let Some(import) = &self.import {
+            let share = import.total_bytes.map(|total| {
+                (import.job.bytes_processed() as f64 / total.max(1) as f64).min(1.0) as f32
+            });
+            return Some(Activity {
+                label: import.label.clone(),
+                share,
+            });
+        }
+        self.export.as_ref().map(|_| Activity {
+            label: "Exporting".to_owned(),
+            share: None,
+        })
+    }
+
+    fn perform(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::ChooseFile => self.choose_file(ctx),
+            Action::OpenSample => self.open_sample(ctx),
+            Action::ChooseExport => self.choose_export(ctx),
+            Action::ToggleHelp => self.help_open = !self.help_open,
+            Action::Cancel => self.cancel(),
+            Action::SetThreshold(threshold) => {
+                self.threshold_draft = threshold.as_millis();
+                if self.threshold != threshold {
+                    self.threshold = threshold;
+                    self.start_reindex(ctx);
+                }
+            }
+            action => {
+                if let Some(session) = &mut self.session {
+                    apply(session, action);
+                }
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.help_open {
+            self.help_open = false;
+        } else if self.import.take().is_some() {
+            self.notice = Some(Notice {
+                tone: Tone::Info,
+                text: "Import cancelled.".to_owned(),
+            });
+        } else if self.export.take().is_some() {
+            self.notice = Some(Notice {
+                tone: Tone::Info,
+                text: ExportError::Cancelled.to_string(),
+            });
+        } else if self.notice.take().is_none()
+            && let Some(session) = &mut self.session
+        {
+            session.selection = None;
+        }
+    }
+
+    fn advance_playback(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|input| input.time);
+        let elapsed = now - self.previous_time.replace(now).unwrap_or(now);
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if !session.playback.is_playing() {
+            return;
+        }
+        session
+            .playback
+            .advance(std::time::Duration::from_secs_f64(elapsed.max(0.0)));
+        session.window = revealing(session.window, session.full, session.cursor_ms());
+        ctx.request_repaint();
+    }
+
+    fn accept_drops(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .first()
+                .map(|file| file.path().to_owned())
+        });
+        if let Some(path) = dropped {
+            self.open_path(ctx, path);
+        }
+    }
+
+    fn show_notice(&mut self, ui: &mut Ui) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let (title, color) = match notice.tone {
+            Tone::Error => ("Error", theme::ERROR),
+            Tone::Info => ("Done", theme::TEXT_SOFT),
+        };
+        let mut dismissed = false;
+        Panel::top("notice")
+            .frame(bar_frame().fill(theme::CONTROL))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).font(theme::strong()).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dismissed = ui
+                            .button("Dismiss")
+                            .on_hover_text("Dismiss  (Esc)")
+                            .clicked();
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(&notice.text).wrap());
+                        });
+                    });
+                });
+            });
+        if dismissed {
+            self.notice = None;
+        }
+    }
+
+    fn show_viewport(&mut self, ui: &mut Ui, frame: &eframe::Frame, actions: &mut Vec<Action>) {
+        let loading = self.import.as_ref().map(|import| import.label.as_str());
+        let Some(session) = &mut self.session else {
+            toolbar::empty_state(ui, loading, actions);
+            return;
+        };
+        if session.recording.log().is_empty() {
+            ui.centered_and_justified(|ui| {
+                let text = "This log has a header and no samples. Open another file.";
+                ui.label(RichText::new(text).color(theme::TEXT_SOFT));
+            });
+            return;
+        }
+        let rect = ui.available_rect_before_wrap();
+        if rect.width() < 2.0 || rect.height() < 2.0 {
+            return;
+        }
+        session.resize_viewport(glam::Vec2::new(rect.width(), rect.height()));
+        let picked = viewport::interact(ui, rect, session, actions);
+        let grid_step = viewport::grid_step(session);
+        let unavailable = match (&mut self.renderer, frame.wgpu_render_state()) {
+            _ if self.route_error.is_some() => self.route_error.as_deref(),
+            (Some(renderer), Some(state)) => {
+                let pixels_per_point = ui.pixels_per_point();
+                let limit = state.device.limits().max_texture_dimension_2d as f32;
+                let pixels =
+                    |points: f32| (points * pixels_per_point).round().clamp(1.0, limit) as u32;
+                let view = SceneView {
+                    camera: session.camera,
+                    size: [pixels(rect.width()), pixels(rect.height())],
+                    pixels_per_point,
+                    played: session
+                        .flight()
+                        .last_sample_at_or_before(session.cursor_ms())
+                        .unwrap_or(0) as u32,
+                    grid_step,
+                };
+                let texture = renderer.show(state, &session.recording.route, &view);
+                viewport::show_image(ui, rect, texture);
+                None
+            }
+            _ => Some("No GPU renderer is available, so the 3D view is off."),
+        };
+        if let Some(reason) = unavailable {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                reason,
+                theme::body(),
+                theme::GAP,
+            );
+        } else {
+            viewport::Overlay {
+                painter: ui.painter_at(rect),
+                rect,
+                session,
+                grid_step,
+            }
+            .draw(picked);
+        }
+        viewport::controls(ui, rect, session, actions);
+    }
+
+    fn show_help(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("shortcuts"))
+            .frame(
+                Frame::new()
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0, theme::GRID_MAJOR))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(470.0);
+                ui.label(RichText::new("Keyboard shortcuts").font(theme::strong()));
+                ui.add_space(theme::SPACE_2);
+                egui::Grid::new("shortcut grid")
+                    .num_columns(2)
+                    .spacing([theme::SPACE_4, 6.0])
+                    .show(ui, |ui| {
+                        for (keys, meaning) in SHORTCUT_HELP {
+                            ui.label(RichText::new(keys).font(theme::number()));
+                            ui.label(RichText::new(meaning).color(theme::TEXT_SOFT));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(theme::SPACE_3);
+                ui.button("Close").clicked()
+            });
+        if modal.inner || modal.should_close() {
+            self.help_open = false;
+        }
+    }
+}
+
+impl eframe::App for FlightScope {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.accept_drops(&ctx);
+        self.poll_jobs(&ctx, frame);
+        self.advance_playback(&ctx);
+        self.actions.extend(shortcuts(&ctx));
+        while let Some(action) = self.actions.pop_front() {
+            self.perform(&ctx, action);
+        }
+
+        let previous_hover = self
+            .session
+            .as_mut()
+            .and_then(|session| session.hover_ms.take());
+        let mut actions = Vec::new();
+        let activity = self.activity();
+        let source = self
+            .session
+            .as_ref()
+            .and_then(|session| session.recording.log().source())
+            .map(|path| path.display().to_string());
+        Panel::top("toolbar")
+            .exact_size(40.0)
+            .frame(bar_frame())
+            .show(ui, |ui| {
+                let name = self
+                    .session
+                    .as_ref()
+                    .map(|session| session.recording.name.as_str());
+                toolbar::show(ui, name, source.as_deref(), activity.as_ref(), &mut actions);
+            });
+        self.show_notice(ui);
+
+        let exporting = self.export.is_some() || self.dialog.is_some();
+        if let Some(session) = &mut self.session
+            && !session.recording.log().is_empty()
+        {
+            Panel::bottom("timeline")
+                .exact_size(94.0)
+                .frame(
+                    Frame::new()
+                        .fill(theme::PANEL)
+                        .inner_margin(Margin::symmetric(8, 8)),
+                )
+                .show(ui, |ui| self.timeline.show(ui, session, &mut actions));
+            Panel::right("inspector")
+                .exact_size(INSPECTOR_WIDTH)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme::PANEL)
+                        .inner_margin(Margin::symmetric(16, 0)),
+                )
+                .show(ui, |ui| {
+                    inspector::show(
+                        ui,
+                        session,
+                        &mut self.threshold_draft,
+                        exporting,
+                        &mut actions,
+                    );
+                });
+            let available = ui.available_height();
+            Panel::bottom("plots")
+                .resizable(true)
+                .default_size((available * 0.36).max(180.0))
+                .size_range(150.0..=(available * 0.5).max(151.0))
+                .frame(Frame::new().fill(theme::PANEL))
+                .show(ui, |ui| self.charts.show(ui, session, &mut actions));
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(theme::CANVAS))
+            .show(ui, |ui| self.show_viewport(ui, frame, &mut actions));
+        show_drop_target(&ctx);
+        self.show_help(&ctx);
+
+        let hover = self.session.as_ref().and_then(|session| session.hover_ms);
+        if !actions.is_empty() || hover != previous_hover {
+            ctx.request_repaint();
+        }
+        self.actions.extend(actions);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(export) = self.export.take() {
+            export.cancel_and_wait();
+        }
+    }
+}
+
+fn bar_frame() -> Frame {
+    Frame::new()
+        .fill(theme::PANEL)
+        .inner_margin(Margin::symmetric(16, 6))
+        .stroke(Stroke::NONE)
+}
+
+fn show_drop_target(ctx: &egui::Context) {
+    if ctx.input(|input| input.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("drop target"),
+    ));
+    let rect = ctx.content_rect();
+    painter.rect_filled(rect, 0, theme::CANVAS.gamma_multiply(0.85));
+    painter.rect_stroke(
+        rect.shrink(12.0),
+        0,
+        Stroke::new(2.0, theme::ROUTE),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop to open this log",
+        theme::readout(),
+        theme::TEXT,
+    );
+}
+
+fn apply(session: &mut Session, action: Action) {
+    let recording = Arc::clone(&session.recording);
+    let flight = &recording.flight;
+    let times = flight.log().times();
+    let cursor = session.cursor_ms();
+    let target = match action {
+        Action::Seek(time_ms) | Action::Reveal(time_ms) => Some(time_ms),
+        Action::StepSample(direction) if direction < 0 => {
+            flight.last_sample_before(cursor).map(|index| times[index])
+        }
+        Action::StepSample(_) => flight.first_sample_after(cursor).map(|index| times[index]),
+        Action::StepSecond(direction) => Some(cursor.saturating_add(i64::from(direction) * 1000)),
+        Action::GoToStart => Some(session.first_ms),
+        Action::GoToEnd => Some(session.last_ms),
+        Action::PreviousGap => flight.previous_gap(cursor).map(|gap| gap.midpoint_ms()),
+        Action::NextGap => flight.next_gap(cursor).map(|gap| gap.midpoint_ms()),
+        Action::LastValid => match flight.locate(cursor) {
+            Reading::Gap { left } => Some(times[left]),
+            _ => None,
+        },
+        Action::FirstRecovered => match flight.locate(cursor) {
+            Reading::Gap { left } => Some(times[left + 1]),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(time_ms) = target {
+        session.playback.seek(time_ms);
+        if !matches!(action, Action::Seek(_)) {
+            session.playback.pause();
+        }
+        session.window = revealing(session.window, session.full, session.cursor_ms());
+        return;
+    }
+    match action {
+        Action::TogglePlayback => session.playback.toggle(),
+        Action::SetSpeed(speed) => session.playback.set_speed(speed),
+        Action::StepSpeed { faster } => session.playback.step_speed(faster),
+        Action::MarkStart => {
+            let end = session
+                .selection
+                .map_or(session.last_ms, |(_, end)| end)
+                .max(cursor);
+            session.selection = Some((cursor, end));
+        }
+        Action::MarkEnd => {
+            let start = session
+                .selection
+                .map_or(session.first_ms, |(start, _)| start)
+                .min(cursor);
+            session.selection = Some((start, cursor));
+        }
+        Action::Select(start, end) => {
+            session.selection = Some((start.max(session.first_ms), end.min(session.last_ms)));
+        }
+        Action::ClearSelection => session.selection = None,
+        Action::ZoomToSelection => {
+            if let Some(selection) = session.selection {
+                let TimeWindow { start_ms, end_ms } = full_window(selection);
+                session.window = TimeWindow {
+                    start_ms: start_ms.max(session.full.start_ms),
+                    end_ms: end_ms.min(session.full.end_ms),
+                };
+            }
+        }
+        Action::ZoomTime { anchor_ms, factor } => {
+            session.window = zoomed(session.window, session.full, anchor_ms, factor);
+        }
+        Action::ZoomTimeAtCursor(factor) => {
+            session.window = zoomed(session.window, session.full, cursor, factor);
+        }
+        Action::PanTime(fraction) => {
+            session.window = panned(session.window, session.full, fraction);
+        }
+        Action::ShowAll => session.window = session.full,
+        Action::Frame(preset) => session.frame(preset),
+        Action::MoveCamera(change) => session.move_camera(change),
+        _ => {}
+    }
+}
+
+const SHORTCUT_HELP: [(&str, &str); 17] = [
+    ("Space", "Play or pause"),
+    ("Left / Right", "Previous or next sample"),
+    ("Shift Left / Right", "Back or forward one second"),
+    ("Home / End", "Start or end of the recording"),
+    ("G / Shift G", "Next or previous gap"),
+    (
+        "L / R",
+        "Last valid or first recovered sample, inside a gap",
+    ),
+    ("[ / ]", "Slower or faster playback"),
+    ("I / O", "Set the start or end of the interval"),
+    ("Shift drag", "Select an interval on a plot or the timeline"),
+    ("Z / F", "Show the interval or the whole recording"),
+    ("+ / -", "Zoom the plots at the cursor"),
+    ("W A S D", "Orbit the 3D view"),
+    ("Q / E", "Zoom the 3D view out or in"),
+    ("Shift drag", "Pan the 3D view"),
+    ("T / 0", "Top-down view, reset the view"),
+    ("Cmd/Ctrl O, E", "Open a log, export the interval"),
+    ("Esc", "Cancel, dismiss or clear the interval"),
+];
+
+fn shortcuts(ctx: &egui::Context) -> Vec<Action> {
+    if ctx.text_edit_focused() {
+        return Vec::new();
+    }
+    let widget_focused = ctx.memory(|memory| memory.focused().is_some());
+    let orbit = |yaw: f32, pitch: f32| Action::MoveCamera(CameraMove::Orbit { yaw, pitch });
+    let bindings = [
+        (Modifiers::COMMAND, Key::O, Action::ChooseFile),
+        (Modifiers::COMMAND, Key::E, Action::ChooseExport),
+        (Modifiers::NONE, Key::Escape, Action::Cancel),
+        (Modifiers::NONE, Key::F1, Action::ToggleHelp),
+        (Modifiers::SHIFT, Key::ArrowLeft, Action::StepSecond(-1)),
+        (Modifiers::SHIFT, Key::ArrowRight, Action::StepSecond(1)),
+        (Modifiers::NONE, Key::ArrowLeft, Action::StepSample(-1)),
+        (Modifiers::NONE, Key::ArrowRight, Action::StepSample(1)),
+        (Modifiers::NONE, Key::Home, Action::GoToStart),
+        (Modifiers::NONE, Key::End, Action::GoToEnd),
+        (Modifiers::SHIFT, Key::G, Action::PreviousGap),
+        (Modifiers::NONE, Key::G, Action::NextGap),
+        (Modifiers::NONE, Key::L, Action::LastValid),
+        (Modifiers::NONE, Key::R, Action::FirstRecovered),
+        (
+            Modifiers::NONE,
+            Key::OpenBracket,
+            Action::StepSpeed { faster: false },
+        ),
+        (
+            Modifiers::NONE,
+            Key::CloseBracket,
+            Action::StepSpeed { faster: true },
+        ),
+        (Modifiers::NONE, Key::I, Action::MarkStart),
+        (Modifiers::NONE, Key::O, Action::MarkEnd),
+        (Modifiers::NONE, Key::Z, Action::ZoomToSelection),
+        (Modifiers::NONE, Key::F, Action::ShowAll),
+        (Modifiers::NONE, Key::Plus, Action::ZoomTimeAtCursor(1.5)),
+        (Modifiers::NONE, Key::Equals, Action::ZoomTimeAtCursor(1.5)),
+        (
+            Modifiers::NONE,
+            Key::Minus,
+            Action::ZoomTimeAtCursor(1.0 / 1.5),
+        ),
+        (Modifiers::NONE, Key::W, orbit(0.0, 0.08)),
+        (Modifiers::NONE, Key::S, orbit(0.0, -0.08)),
+        (Modifiers::NONE, Key::A, orbit(-0.08, 0.0)),
+        (Modifiers::NONE, Key::D, orbit(0.08, 0.0)),
+        (
+            Modifiers::NONE,
+            Key::E,
+            Action::MoveCamera(CameraMove::Zoom(1.15)),
+        ),
+        (
+            Modifiers::NONE,
+            Key::Q,
+            Action::MoveCamera(CameraMove::Zoom(1.0 / 1.15)),
+        ),
+        (Modifiers::NONE, Key::T, Action::Frame(Preset::TopDown)),
+        (Modifiers::NONE, Key::Num0, Action::Frame(Preset::Overview)),
+    ];
+    ctx.input_mut(|input| {
+        let mut actions: Vec<Action> = bindings
+            .into_iter()
+            .filter(|&(modifiers, key, _)| input.consume_key(modifiers, key))
+            .map(|(_, _, action)| action)
+            .collect();
+        if !widget_focused && input.consume_key(Modifiers::NONE, Key::Space) {
+            actions.push(Action::TogglePlayback);
+        }
+        actions
+    })
+}
