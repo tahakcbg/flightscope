@@ -12,6 +12,7 @@ use crate::widgets::{Status, plot_area};
 
 const GUTTER: f32 = 56.0;
 const AXIS_HEIGHT: f32 = 20.0;
+const CROWDED: usize = 24;
 const PLOT_GAP: f32 = 6.0;
 const DOT_SPACING: f32 = 7.0;
 
@@ -257,6 +258,11 @@ pub fn draw_time_labels(
 }
 
 pub fn draw_gap_bands(painter: &Painter, axis: &TimeAxis, area: Rect, bands: &[GapBand]) {
+    let edge = if bands.len() > CROWDED {
+        theme::GAP.gamma_multiply(0.4)
+    } else {
+        theme::GAP
+    };
     for band in bands {
         let left = axis.x_of(band.left_ms).max(area.left());
         let right = axis.x_of(band.right_ms).min(area.right());
@@ -266,7 +272,7 @@ pub fn draw_gap_bands(painter: &Painter, axis: &TimeAxis, area: Rect, bands: &[G
             theme::hatch(painter, rect, theme::GAP.gamma_multiply(0.32));
         }
         for x in [rect.left(), rect.right()] {
-            painter.vline(x, area.y_range(), Stroke::new(1.0, theme::GAP));
+            painter.vline(x, area.y_range(), Stroke::new(1.0, edge));
         }
     }
 }
@@ -335,10 +341,11 @@ impl PlotFrame<'_> {
             }
         }
 
-        let title = clipped.text(
+        let title = theme::backed_text(
+            &clipped,
             area.left_top() + vec2(theme::SPACE_2, 5.0),
             Align2::LEFT_TOP,
-            format!("{}, {}", plot.title(), plot.unit()),
+            &format!("{}, {}", plot.title(), plot.unit()),
             theme::label(),
             theme::TEXT_SOFT,
         );
@@ -351,7 +358,8 @@ impl PlotFrame<'_> {
             title.right_top(),
         );
         if cached.is_envelope {
-            clipped.text(
+            theme::backed_text(
+                &clipped,
                 area.right_top() + vec2(-theme::SPACE_2, 5.0),
                 Align2::RIGHT_TOP,
                 "Lowest and highest sample per pixel",
@@ -414,10 +422,11 @@ fn draw_reading(
         (_, Some(value)) => format::signed(value, 2),
         (_, None) => status.label().to_owned(),
     };
-    painter.text(
+    theme::backed_text(
+        painter,
         beside + vec2(theme::SPACE_2, -1.0),
         Align2::LEFT_TOP,
-        text,
+        &text,
         theme::number(),
         status.color(),
     );

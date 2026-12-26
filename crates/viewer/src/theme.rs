@@ -168,7 +168,18 @@ pub fn dashed_line(painter: &Painter, from: egui::Pos2, to: egui::Pos2, stroke: 
 }
 
 pub fn pill(painter: &Painter, anchor: egui::Pos2, align: Align2, text: &str, color: Color32) {
-    let galley = painter.layout_no_wrap(text.to_owned(), small_number(), color);
+    backed_text(painter, anchor, align, text, small_number(), color);
+}
+
+pub fn backed_text(
+    painter: &Painter,
+    anchor: egui::Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
     let rect = align.anchor_size(anchor, galley.size());
     painter.rect_filled(
         rect.expand2(vec2(5.0, 2.0)),
@@ -176,6 +187,7 @@ pub fn pill(painter: &Painter, anchor: egui::Pos2, align: Align2, text: &str, co
         CANVAS.gamma_multiply(0.88),
     );
     painter.galley(rect.min, galley, color);
+    rect
 }
 
 #[cfg(test)]

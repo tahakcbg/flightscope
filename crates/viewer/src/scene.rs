@@ -14,6 +14,7 @@ const SAMPLES: u32 = 4;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const POINT_BYTES: u64 = size_of::<[f32; 4]>() as u64;
+const CROWDED_MARKERS: usize = 48;
 const UNIFORM_ROWS: usize = 15;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -506,6 +507,11 @@ fn uniform_rows(route: &Route, view: &SceneView, progress: Progress) -> [[f32; 4
         Projection::Perspective => (distance - reach * 0.6, distance + reach * 1.6),
         Projection::Orthographic => (f32::MAX * 0.25, f32::MAX * 0.5),
     };
+    let marker_radius = if route.markers().len() > CROWDED_MARKERS {
+        2.5
+    } else {
+        6.0
+    };
     let color = |color: Color32| color.to_normalized_gamma_f32();
     [
         matrix[0],
@@ -523,7 +529,7 @@ fn uniform_rows(route: &Route, view: &SceneView, progress: Progress) -> [[f32; 4
         [
             phase.x,
             phase.y,
-            6.0 * view.pixels_per_point,
+            marker_radius * view.pixels_per_point,
             progress.share,
         ],
         color(theme::CANVAS),
