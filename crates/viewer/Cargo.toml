@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "system_fonts", "wayland", "wgpu", "x11"] }
 flightscope-core.workspace = true
 glam = "0.34"
 
