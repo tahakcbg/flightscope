@@ -8,6 +8,10 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
+[workspace.dependencies]
+csv = "1.4"
+thiserror = "2.0"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 rust_2018_idioms = { level = "warn", priority = -1 }
