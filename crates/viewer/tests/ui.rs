@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use flightscope::recording::{Preset, Session};
+use flightscope::recording::{CameraMove, Preset, Session};
 use flightscope::{Action, FlightScope};
 use flightscope_core::{GapThreshold, JobControl, SAMPLE_FLIGHT, TimeWindow, open};
 
@@ -21,6 +21,36 @@ fn empty_app() -> App {
         .with_step_dt(0.1)
         .allow_missing_glyphs()
         .build_eframe(|cc| FlightScope::new(cc))
+}
+
+fn rendering_app() -> App {
+    let mut app = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .with_step_dt(0.1)
+        .wgpu()
+        .build_eframe(|cc| FlightScope::new(cc));
+    let ctx = app.ctx.clone();
+    app.state_mut().open_sample(&ctx);
+    settle(&mut app);
+    app
+}
+
+fn count_in_view(app: &mut App, matches: fn([u8; 3]) -> bool) -> usize {
+    let view = area(app, "3D trajectory");
+    let image = app.render().expect("the frame renders");
+    image
+        .enumerate_pixels()
+        .filter(|(x, y, _)| view.contains(pos2(*x as f32, *y as f32)))
+        .filter(|(_, _, pixel)| matches([pixel[0], pixel[1], pixel[2]]))
+        .count()
+}
+
+fn is_amber([red, green, blue]: [u8; 3]) -> bool {
+    red > 200 && (130..200).contains(&green) && blue < 110
+}
+
+fn is_white([red, green, blue]: [u8; 3]) -> bool {
+    red.min(green).min(blue) > 225
 }
 
 fn settle(app: &mut App) {
@@ -601,4 +631,84 @@ fn an_idle_window_requests_no_frames() {
     app.remove_cursor();
     app.run();
     assert!(app.run() <= 2);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn the_aircraft_disappears_from_the_view_inside_a_gap() {
+    let mut app = rendering_app();
+    perform(&mut app, Action::Seek(10_000));
+    let observed = count_in_view(&mut app, is_white);
+    let marked = count_in_view(&mut app, is_amber);
+    perform(&mut app, Action::Seek(22_500));
+    let unknown = count_in_view(&mut app, is_white);
+    let warned = count_in_view(&mut app, is_amber);
+    assert!(observed > unknown + 60, "{observed} then {unknown}");
+    assert!(warned > marked + 60, "{marked} then {warned}");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn every_recording_draws_from_every_side() {
+    let folder = tempfile::tempdir().unwrap();
+    let logs = [
+        write_log(folder.path(), "one.csv", std::iter::once((42, -3.0))),
+        write_log(folder.path(), "level.csv", (0..500).map(|i| (i * 100, 5.0))),
+        write_log(
+            folder.path(),
+            "below.csv",
+            (0..500).map(|i| (i * 100, -500.0 - i as f64)),
+        ),
+        write_log(
+            folder.path(),
+            "sparse.csv",
+            (0..300).map(|i| (i * 1_000, i as f64 % 9.0)),
+        ),
+    ];
+    let mut app = rendering_app();
+    for path in &logs {
+        open_file(&mut app, path);
+        for size in [vec2(1440.0, 900.0), vec2(960.0, 640.0)] {
+            app.set_size(size);
+            app.run_steps(2);
+            for action in [
+                Action::Frame(Preset::TopDown),
+                Action::Frame(Preset::Overview),
+                Action::MoveCamera(CameraMove::Orbit {
+                    yaw: 2.0,
+                    pitch: -0.4,
+                }),
+                Action::MoveCamera(CameraMove::Zoom(30.0)),
+                Action::MoveCamera(CameraMove::Orbit {
+                    yaw: 1.5,
+                    pitch: 1.0,
+                }),
+                Action::GoToEnd,
+            ] {
+                perform(&mut app, action);
+            }
+            perform(&mut app, Action::Frame(Preset::Overview));
+            let drawn = count_in_view(&mut app, is_white);
+            assert!(drawn > 60, "{} at {size}: {drawn}", path.display());
+        }
+        app.set_size(vec2(1440.0, 900.0));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn hovering_the_route_shows_its_reading() {
+    let mut app = rendering_app();
+    let view = area(&app, "3D trajectory");
+    let [x, y, z, _] = session(&app).recording.route.points()[120];
+    let projected = session(&app)
+        .camera
+        .project(glam::Vec3::new(x, y, z), session(&app).viewport())
+        .unwrap();
+    let before = count_in_view(&mut app, is_white);
+    app.hover_at(view.min + vec2(projected.position.x, projected.position.y));
+    app.run_steps(3);
+    assert!(session(&app).hover_ms.is_some());
+    let after = count_in_view(&mut app, is_white);
+    assert!(after > before + 60, "{before} then {after}");
 }
