@@ -1267,6 +1267,7 @@ dependencies = [
  "egui_kittest",
  "flightscope-core",
  "glam",
+ "image",
  "pollster",
  "proptest",
  "rfd",
