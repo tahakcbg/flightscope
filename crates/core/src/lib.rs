@@ -1,10 +1,12 @@
 #![warn(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod control;
+pub mod flight;
 pub mod import;
 pub mod log;
 
 pub use control::JobControl;
+pub use flight::{Estimate, Flight, Gap, GapThreshold, Reading};
 pub use import::{ImportError, import, open};
 pub use log::{Channel, FlightLog, ImportReport, Sample, TimeAnomaly, TimeAnomalyKind};
 

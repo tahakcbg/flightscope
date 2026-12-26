@@ -1,0 +1,243 @@
+mod reference;
+
+use std::sync::Arc;
+
+use flightscope_core::{
+    Channel, Estimate, Flight, GapThreshold, JobControl, Reading, SAMPLE_FLIGHT, import,
+};
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+use reference::{Expected, Row};
+
+const HEADER: &str = "time_ms,east_m,north_m,altitude_m,speed_mps\n";
+
+fn flight(csv: &str, threshold_ms: u64) -> Flight {
+    let log = import(csv.as_bytes(), &JobControl::default()).unwrap();
+    Flight::new(
+        Arc::new(log),
+        GapThreshold::from_millis(threshold_ms).unwrap(),
+    )
+}
+
+fn row(flight: &Flight, index: usize) -> Row {
+    let sample = flight.log().sample(index);
+    Row {
+        time_ms: sample.time_ms,
+        values: [
+            sample.east_m,
+            sample.north_m,
+            sample.altitude_m,
+            sample.speed_mps,
+        ],
+    }
+}
+
+fn check(flight: &Flight, rows: &[Row], time_ms: i64) {
+    let threshold = flight.threshold().as_millis();
+    let actual = match flight.locate(time_ms) {
+        Reading::Empty | Reading::BeforeStart | Reading::AfterEnd => Expected::OutOfRange,
+        Reading::Observed { index } => Expected::Observed(row(flight, index)),
+        Reading::Between { left } => Expected::Between {
+            left: row(flight, left),
+            right: row(flight, left + 1),
+        },
+        Reading::Gap { left } => Expected::Gap {
+            left: row(flight, left),
+            right: row(flight, left + 1),
+        },
+    };
+    assert_eq!(
+        actual,
+        reference::query(rows, time_ms, threshold),
+        "at {time_ms} ms"
+    );
+}
+
+#[test]
+fn a_thousand_seeded_queries_match_the_linear_reader() {
+    let csv = std::str::from_utf8(SAMPLE_FLIGHT).unwrap();
+    let flight = flight(csv, 500);
+    let rows = reference::read(csv);
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
+    );
+    let mut queries: Vec<i64> = [0, 20_000, 25_000, 60_000]
+        .into_iter()
+        .flat_map(|edge| [edge - 1, edge, edge + 1])
+        .collect();
+    while queries.len() < 1000 {
+        let tree = (-2_000i64..62_000).new_tree(&mut runner).unwrap();
+        queries.push(proptest::strategy::ValueTree::current(&tree));
+    }
+    for time_ms in queries {
+        check(&flight, &rows, time_ms);
+    }
+}
+
+fn arbitrary_csv() -> impl Strategy<Value = String> {
+    let time = prop_oneof![
+        8 => -40i64..40,
+        1 => any::<i64>(),
+        1 => prop::sample::select(vec![i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]),
+    ];
+    let value = prop::sample::select(vec!["0", "-0.5", "1", "2.25", "-1000000000", "1e-7"]);
+    prop::collection::vec((time, prop::collection::vec(value, 4)), 0..60).prop_map(|rows| {
+        let mut csv = HEADER.to_owned();
+        for (time, values) in rows {
+            csv.push_str(&format!("{time},{}\n", values.join(",")));
+        }
+        csv
+    })
+}
+
+proptest! {
+    #[test]
+    fn indexed_reads_match_the_linear_reader(
+        csv in arbitrary_csv(),
+        threshold in 1u64..30,
+        probes in prop::collection::vec(any::<i64>(), 8),
+    ) {
+        let flight = flight(&csv, threshold);
+        let rows = reference::read(&csv);
+        for probe in probes.into_iter().chain(-45..45) {
+            check(&flight, &rows, probe);
+        }
+        for &Row { time_ms, .. } in &rows {
+            check(&flight, &rows, time_ms.saturating_sub(1));
+            check(&flight, &rows, time_ms);
+            check(&flight, &rows, time_ms.saturating_add(1));
+        }
+    }
+
+    #[test]
+    fn every_input_row_is_kept_or_accounted_for(csv in arbitrary_csv()) {
+        let log = import(csv.as_bytes(), &JobControl::default()).unwrap();
+        let report = log.report();
+        prop_assert_eq!(
+            log.len() + report.duplicate_rows + report.conflicting_rows,
+            report.input_rows
+        );
+        prop_assert!(log.times().is_sorted_by(|a, b| a < b));
+        let rows = reference::read(&csv);
+        let reversals = rows.windows(2).filter(|pair| pair[1].time_ms < pair[0].time_ms).count();
+        prop_assert_eq!(report.time_reversals, reversals);
+        for index in 0..log.len() {
+            let original = rows[log.line(index) as usize - 2];
+            prop_assert_eq!(original.time_ms, log.times()[index]);
+            for channel in Channel::ALL {
+                prop_assert_eq!(original.values[channel as usize], log.channel(channel)[index]);
+            }
+        }
+    }
+
+    #[test]
+    fn gap_navigation_matches_a_scan(
+        csv in arbitrary_csv(),
+        threshold in 1u64..30,
+        probe in -45i64..45,
+    ) {
+        let flight = flight(&csv, threshold);
+        let gaps: Vec<_> = (0..flight.gap_count()).filter_map(|gap| flight.gap(gap)).collect();
+        let next = gaps.iter().find(|gap| gap.left_ms >= probe).copied();
+        let previous = gaps.iter().rev().find(|gap| gap.right_ms <= probe).copied();
+        prop_assert_eq!(flight.next_gap(probe), next);
+        prop_assert_eq!(flight.previous_gap(probe), previous);
+        for gap in gaps {
+            let inside = matches!(flight.locate(gap.midpoint_ms()), Reading::Gap { .. });
+            prop_assert!(inside);
+        }
+    }
+}
+
+#[test]
+fn the_threshold_itself_is_not_a_gap() {
+    let csv = format!("{HEADER}0,0,0,0,0\n500,1,0,0,0\n1001,2,0,0,0\n");
+    let flight = flight(&csv, 500);
+    assert_eq!(flight.gap_count(), 1);
+    assert!(flight.is_connected(0));
+    assert!(!flight.is_connected(1));
+    assert!(!flight.is_connected(2));
+    assert!(matches!(flight.locate(250), Reading::Between { left: 0 }));
+    assert!(matches!(flight.locate(501), Reading::Gap { left: 1 }));
+}
+
+#[test]
+fn consecutive_gaps_stay_separate() {
+    let csv = format!("{HEADER}0,0,0,0,0\n1000,1,0,0,0\n2000,2,0,0,0\n");
+    let flight = flight(&csv, 500);
+    assert_eq!(flight.gap_count(), 2);
+    assert_eq!(flight.next_gap(500).unwrap().left_ms, 1000);
+    assert_eq!(flight.next_gap(0).unwrap().left_ms, 0);
+    assert_eq!(flight.previous_gap(1500).unwrap().right_ms, 1000);
+    assert_eq!(flight.next_gap(1500), None);
+    assert!(matches!(
+        flight.locate(1000),
+        Reading::Observed { index: 1 }
+    ));
+}
+
+#[test]
+fn estimates_are_linear_and_labelled() {
+    let csv = format!("{HEADER}0,0,10,-4,1\n100,10,20,-8,3\n");
+    let flight = flight(&csv, 500);
+    let Estimate::Interpolated(sample) = flight.estimate(25) else {
+        panic!("expected an interpolated reading");
+    };
+    assert_eq!(sample.time_ms, 25);
+    assert_eq!(
+        [
+            sample.east_m,
+            sample.north_m,
+            sample.altitude_m,
+            sample.speed_mps
+        ],
+        [2.5, 12.5, -5.0, 1.5]
+    );
+    assert!(matches!(flight.estimate(100), Estimate::Observed(_)));
+    assert_eq!(flight.estimate(101), Estimate::Unknown);
+}
+
+#[test]
+fn sample_stepping_stops_at_the_ends() {
+    let csv = format!("{HEADER}0,0,0,0,0\n10,0,0,0,0\n20,0,0,0,0\n");
+    let flight = flight(&csv, 500);
+    assert_eq!(flight.first_sample_after(10), Some(2));
+    assert_eq!(flight.first_sample_after(20), None);
+    assert_eq!(flight.last_sample_before(10), Some(0));
+    assert_eq!(flight.last_sample_before(0), None);
+    assert_eq!(flight.last_sample_at_or_before(15), Some(1));
+    assert_eq!(flight.last_sample_at_or_before(-1), None);
+}
+
+#[test]
+fn extreme_timestamps_do_not_overflow() {
+    let csv = format!("{HEADER}{},0,0,0,0\n{},1,1,1,1\n", i64::MIN, i64::MAX);
+    let flight = flight(&csv, 500);
+    let gap = flight.gap(0).unwrap();
+    assert_eq!(gap.duration_ms(), u64::MAX);
+    assert!(matches!(flight.locate(0), Reading::Gap { left: 0 }));
+    assert_eq!(gap.midpoint_ms(), -1);
+    assert_eq!(flight.missing_samples(&gap), Some(0));
+}
+
+#[test]
+fn an_empty_recording_answers_every_query_with_nothing() {
+    let flight = flight(HEADER, 500);
+    assert_eq!(flight.locate(0), Reading::Empty);
+    assert_eq!(flight.estimate(0), Estimate::Unknown);
+    assert_eq!(flight.nominal_interval_ms(), None);
+    assert_eq!(flight.next_gap(i64::MIN), None);
+    assert_eq!(flight.previous_gap(i64::MAX), None);
+    assert_eq!(flight.last_sample_at_or_before(0), None);
+    assert_eq!(flight.first_sample_after(0), None);
+}
+
+#[test]
+fn one_row_is_observed_only_at_its_own_time() {
+    let flight = flight(&format!("{HEADER}42,1,2,-3,0\n"), 500);
+    assert_eq!(flight.locate(42), Reading::Observed { index: 0 });
+    assert_eq!(flight.locate(41), Reading::BeforeStart);
+    assert_eq!(flight.locate(43), Reading::AfterEnd);
+    assert_eq!(flight.gap_count(), 0);
+}
