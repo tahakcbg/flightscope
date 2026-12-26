@@ -1,0 +1,219 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use flightscope_core::{
+    Channel, Flight, FlightLog, GapThreshold, ImportError, JobControl, Playback, Pyramid,
+    SAMPLE_FLIGHT, TimeWindow, import, open,
+};
+
+use glam::Vec2;
+
+use crate::camera::Camera;
+use crate::route::Route;
+use crate::time_axis::full_window;
+
+pub const SAMPLE_NAME: &str = "Sample flight";
+
+#[derive(Debug)]
+pub struct Recording {
+    pub name: String,
+    pub flight: Flight,
+    pub route: Route,
+    altitude: Arc<Pyramid>,
+    speed: Arc<Pyramid>,
+}
+
+impl Recording {
+    pub fn load(
+        path: Option<&Path>,
+        threshold: GapThreshold,
+        control: &JobControl,
+    ) -> Result<Self, ImportError> {
+        let (log, name) = match path {
+            Some(path) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                (open(path, control)?, name.to_string_lossy().into_owned())
+            }
+            None => (import(SAMPLE_FLIGHT, control)?, SAMPLE_NAME.to_owned()),
+        };
+        Ok(Self::new(name, log, threshold))
+    }
+
+    fn new(name: String, log: FlightLog, threshold: GapThreshold) -> Self {
+        let altitude = Arc::new(Pyramid::new(log.channel(Channel::Altitude)));
+        let speed = Arc::new(Pyramid::new(log.channel(Channel::Speed)));
+        let flight = Flight::new(Arc::new(log), threshold);
+        Self {
+            name,
+            route: Route::new(&flight),
+            flight,
+            altitude,
+            speed,
+        }
+    }
+
+    pub fn with_threshold(&self, threshold: GapThreshold) -> Self {
+        let flight = Flight::new(Arc::clone(self.flight.log()), threshold);
+        Self {
+            name: self.name.clone(),
+            route: Route::new(&flight),
+            flight,
+            altitude: Arc::clone(&self.altitude),
+            speed: Arc::clone(&self.speed),
+        }
+    }
+
+    pub fn log(&self) -> &FlightLog {
+        self.flight.log()
+    }
+
+    pub fn pyramid(&self, plot: Plot) -> &Pyramid {
+        match plot {
+            Plot::Altitude => &self.altitude,
+            Plot::Speed => &self.speed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plot {
+    Altitude,
+    Speed,
+}
+
+impl Plot {
+    pub const fn channel(self) -> Channel {
+        match self {
+            Self::Altitude => Channel::Altitude,
+            Self::Speed => Channel::Speed,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Altitude => "Altitude",
+            Self::Speed => "Horizontal speed",
+        }
+    }
+
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::Altitude => "m",
+            Self::Speed => "m/s",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Session {
+    pub recording: Arc<Recording>,
+    pub generation: u64,
+    pub first_ms: i64,
+    pub last_ms: i64,
+    pub playback: Playback,
+    pub full: TimeWindow,
+    pub window: TimeWindow,
+    pub selection: Option<(i64, i64)>,
+    pub selection_anchor: Option<i64>,
+    pub hover_ms: Option<i64>,
+    pub camera: Camera,
+    preset: Option<Preset>,
+    viewport: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    Overview,
+    TopDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CameraMove {
+    Orbit { yaw: f32, pitch: f32 },
+    Pan(Vec2),
+    Zoom(f32),
+}
+
+impl Session {
+    pub fn new(recording: Recording, generation: u64) -> Self {
+        let bounds = recording.log().bounds().unwrap_or((0, 0));
+        let full = full_window(bounds);
+        let viewport = Vec2::new(16.0, 9.0);
+        let camera = recording.route.overview(viewport);
+        Self {
+            recording: Arc::new(recording),
+            generation,
+            first_ms: bounds.0,
+            last_ms: bounds.1,
+            playback: Playback::new(bounds),
+            full,
+            window: full,
+            selection: None,
+            selection_anchor: None,
+            hover_ms: None,
+            camera,
+            preset: Some(Preset::Overview),
+            viewport,
+        }
+    }
+
+    pub fn preset(&self) -> Option<Preset> {
+        self.preset
+    }
+
+    pub fn viewport(&self) -> Vec2 {
+        self.viewport
+    }
+
+    pub fn resize_viewport(&mut self, viewport: Vec2) {
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            if let Some(preset) = self.preset {
+                self.frame(preset);
+            }
+        }
+    }
+
+    pub fn frame(&mut self, preset: Preset) {
+        let route = &self.recording.route;
+        self.camera = match preset {
+            Preset::Overview => route.overview(self.viewport),
+            Preset::TopDown => route.top_down(self.viewport),
+        };
+        self.preset = Some(preset);
+    }
+
+    pub fn move_camera(&mut self, change: CameraMove) {
+        match change {
+            CameraMove::Orbit { yaw, pitch } => self.camera.orbit(yaw, pitch),
+            CameraMove::Pan(pixels) => self.camera.pan(pixels, self.viewport),
+            CameraMove::Zoom(factor) => self.camera.zoom(factor),
+        }
+        self.preset = None;
+    }
+
+    pub fn flight(&self) -> &Flight {
+        &self.recording.flight
+    }
+
+    pub fn cursor_ms(&self) -> i64 {
+        self.playback.cursor_ms()
+    }
+
+    pub fn elapsed(&self, time_ms: i64) -> u64 {
+        if time_ms < self.first_ms {
+            0
+        } else {
+            self.first_ms.abs_diff(time_ms)
+        }
+    }
+
+    pub fn export_range(&self) -> (i64, i64) {
+        self.selection.unwrap_or_else(|| {
+            self.recording
+                .log()
+                .bounds()
+                .unwrap_or((self.first_ms, self.first_ms))
+        })
+    }
+}
