@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+validate() {
+    LC_ALL=C awk '
+    function reject(reason) { print reason > "/dev/stderr"; invalid=1 }
+    { sub(/\r$/, "") }
+    NR == 1 {
+        if ($0 !~ /^(feat|fix|perf|refactor|test|docs|build|ci|chore|style|revert)\([a-z][a-z0-9]*(-[a-z0-9]+)*\)!?: [a-z]/)
+            reject("Expected type(scope): imperative summary")
+        if (length > 72 || /[^ -~]/ || /[. ]$/)
+            reject("Use up to 72 printable ASCII characters and no final period or space")
+        breaking = /\)!: /
+    }
+    NR == 2 && /[^[:space:]]/ { reject("Leave a blank line after the subject") }
+    NR > 2 && /^BREAKING CHANGE: [^[:space:]]/ { footer=1 }
+    END {
+        if (!NR) reject("Empty commit message")
+        if (breaking && !footer) reject("Add a BREAKING CHANGE: migration note")
+        if (!breaking && footer) reject("Mark the subject with ! before the colon")
+        exit invalid ? 1 : 0
+    }'
+}
+
+if [ "${1:-}" = --message ]; then
+    message=$(git stripspace --strip-comments < "$2")
+    printf '%s\n' "$message" | validate
+    exit
+fi
+
+range=${1:-HEAD}
+commits=$(git rev-list --reverse --no-merges --end-of-options "$range")
+for sha in $commits; do
+    message=$(git show -s --format=%B "$sha")
+    if ! printf '%s\n' "$message" | validate; then
+        echo "Invalid message in $sha" >&2
+        exit 1
+    fi
+done

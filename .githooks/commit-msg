@@ -1,0 +1,5 @@
+#!/bin/sh
+if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+    exit 0
+fi
+exec sh scripts/check-commits --message "$1"

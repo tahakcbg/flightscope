@@ -1,0 +1,26 @@
+{
+  "file": "survey.csv",
+  "input_rows_excluding_header": 553,
+  "unique_samples": 552,
+  "duplicate_rows": 1,
+  "adjacent_time_reversals": 1,
+  "first_ms": 0,
+  "last_ms": 60000,
+  "gap_threshold_ms": 500,
+  "gaps": [{"left_ms":20000,"right_ms":25000,"missing_samples_at_10hz":49}],
+  "queries": [
+    {"time_ms":-1,"status":"out_of_range"},
+    {"time_ms":0,"status":"observed"},
+    {"time_ms":10000,"status":"observed"},
+    {"time_ms":20000,"status":"observed"},
+    {"time_ms":20001,"status":"gap","last_valid_ms":20000},
+    {"time_ms":22500,"status":"gap","last_valid_ms":20000},
+    {"time_ms":24999,"status":"gap","last_valid_ms":20000},
+    {"time_ms":25000,"status":"observed"},
+    {"time_ms":35000,"status":"observed"},
+    {"time_ms":35050,"status":"between_samples","left_ms":35000,"right_ms":35100},
+    {"time_ms":35100,"status":"observed"},
+    {"time_ms":60000,"status":"observed"},
+    {"time_ms":60001,"status":"out_of_range"}
+  ]
+}
