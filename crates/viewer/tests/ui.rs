@@ -493,6 +493,96 @@ fn escape_cancels_an_import() {
 }
 
 #[test]
+fn a_cancelled_export_reports_what_really_happened() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = write_log(
+        folder.path(),
+        "long.csv",
+        (0..200_000).map(|i| (i * 100, 1.0)),
+    );
+    let mut app = empty_app();
+    open_file(&mut app, &source);
+    let target = folder.path().join("part.csv");
+    for delay in 0..20 {
+        let ctx = app.ctx.clone();
+        app.state_mut().export_to(&ctx, target.clone());
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(delay) {
+            std::thread::yield_now();
+        }
+        app.key_press(Key::Escape);
+        app.step();
+        settle(&mut app);
+        let notice = app.state().notice().unwrap().to_owned();
+        if target.exists() {
+            assert!(notice.starts_with("Exported 200,000 samples"), "{notice}");
+            let exported = open(&target, &JobControl::default()).unwrap();
+            assert_eq!(exported.len(), 200_000);
+            fs::remove_file(&target).unwrap();
+        } else {
+            assert_eq!(notice, "Export cancelled. No file was written or changed.");
+        }
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn escape_does_not_hide_the_result_of_a_finished_export() {
+    let folder = tempfile::tempdir().unwrap();
+    let target = folder.path().join("part.csv");
+    let mut app = sample_app();
+    let ctx = app.ctx.clone();
+    app.state_mut().export_to(&ctx, target.clone());
+    while !target.exists() {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    app.key_press(Key::Escape);
+    app.step();
+    settle(&mut app);
+    let notice = app.state().notice().unwrap();
+    assert!(notice.starts_with("Exported"), "{notice}");
+}
+
+#[test]
+fn a_second_export_waits_for_the_first() {
+    let folder = tempfile::tempdir().unwrap();
+    let [first, second] = ["first.csv", "second.csv"].map(|name| folder.path().join(name));
+    let mut app = sample_app();
+    let ctx = app.ctx.clone();
+    app.state_mut().export_to(&ctx, first.clone());
+    app.state_mut().export_to(&ctx, second.clone());
+    let notice = app.state().notice().unwrap();
+    assert!(notice.starts_with("Another export is still running"));
+    settle(&mut app);
+    assert!(first.exists() && !second.exists());
+    app.state_mut().export_to(&ctx, second.clone());
+    settle(&mut app);
+    assert_eq!(fs::read(first).unwrap(), fs::read(second).unwrap());
+}
+
+#[test]
+fn rapid_threshold_changes_settle_on_the_last_one() {
+    let mut app = sample_app();
+    let threshold = |ms| GapThreshold::from_millis(ms).unwrap();
+    for ms in (100..6_000).step_by(37).chain([5_000]) {
+        app.state_mut().queue(Action::SetThreshold(threshold(ms)));
+        app.step();
+    }
+    settle(&mut app);
+    assert_eq!(session(&app).flight().threshold(), threshold(5_000));
+    assert_eq!(session(&app).flight().gap_count(), 0);
+
+    let original = Arc::downgrade(&session(&app).recording);
+    for ms in [700, 5_000] {
+        app.state_mut().queue(Action::SetThreshold(threshold(ms)));
+    }
+    app.step();
+    settle(&mut app);
+    assert!(original.upgrade().is_some());
+}
+
+#[test]
 fn a_superseded_import_never_appears() {
     let folder = tempfile::tempdir().unwrap();
     let slow = write_log(

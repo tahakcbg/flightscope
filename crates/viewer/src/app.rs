@@ -7,11 +7,12 @@ use eframe::egui::{
     self, Align, CentralPanel, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, Stroke, Ui,
 };
 use flightscope_core::{
-    ExportError, ExportSummary, GapThreshold, ImportError, Reading, TimeWindow, export_interval,
+    Cancelled, ExportError, ExportSummary, GapThreshold, ImportError, Reading, TimeWindow,
+    export_interval,
 };
 
 use crate::charts::Charts;
-use crate::jobs::{Job, Progress};
+use crate::jobs::{Job, Latest, Progress};
 use crate::recording::{CameraMove, Preset, Recording, SAMPLE_NAME, Session};
 use crate::scene::{SceneRenderer, SceneView};
 use crate::theme;
@@ -60,10 +61,9 @@ pub struct Activity {
     pub share: Option<f32>,
 }
 
-struct Import {
+struct Source {
     label: String,
     total_bytes: Option<u64>,
-    job: Job<Result<Recording, ImportError>>,
 }
 
 struct ExportRequest {
@@ -103,8 +103,9 @@ pub struct FlightScope {
     threshold_draft: u64,
     renderer: Option<SceneRenderer>,
     route_error: Option<String>,
-    import: Option<Import>,
-    reindex: Option<Job<Recording>>,
+    source: Source,
+    import: Latest<Result<Recording, ImportError>>,
+    reindex: Latest<Result<Recording, Cancelled>>,
     export: Option<Job<Result<ExportSummary, ExportError>>>,
     dialog: Option<Dialog>,
     notice: Option<Notice>,
@@ -129,8 +130,12 @@ impl FlightScope {
                 .as_ref()
                 .map(|state| SceneRenderer::new(&state.device)),
             route_error: None,
-            import: None,
-            reindex: None,
+            source: Source {
+                label: String::new(),
+                total_bytes: None,
+            },
+            import: Latest::new("import"),
+            reindex: Latest::new("reindex"),
             export: None,
             dialog: None,
             notice: None,
@@ -151,7 +156,7 @@ impl FlightScope {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.import.is_some() || self.reindex.is_some() || self.export.is_some()
+        self.import.is_active() || self.reindex.is_active() || self.export.is_some()
     }
 
     pub fn queue(&mut self, action: Action) {
@@ -181,20 +186,13 @@ impl FlightScope {
             .and_then(|path| fs::metadata(path).ok())
             .map(|metadata| metadata.len());
         let threshold = self.threshold;
-        self.import = None;
         self.notice = None;
-        let job = Job::spawn(ctx, "import", move |control| {
+        self.source = Source { label, total_bytes };
+        let started = self.import.start(ctx, move |control| {
             Recording::load(path.as_deref(), threshold, control)
         });
-        match job {
-            Ok(job) => {
-                self.import = Some(Import {
-                    label,
-                    total_bytes,
-                    job,
-                });
-            }
-            Err(error) => self.report_error(format!("Cannot start the import: {error}.")),
+        if let Err(error) = started {
+            self.report_error(format!("Cannot start the import: {error}."));
         }
     }
 
@@ -205,6 +203,10 @@ impl FlightScope {
     }
 
     fn start_export(&mut self, ctx: &egui::Context, request: ExportRequest, path: PathBuf) {
+        if self.export.is_some() {
+            self.report_error("Another export is still running. Try again when it ends.".into());
+            return;
+        }
         let job = Job::spawn(ctx, "export", move |control| {
             export_interval(request.recording.log(), request.interval, &path, control)
         });
@@ -223,10 +225,24 @@ impl FlightScope {
         };
         let recording = Arc::clone(&session.recording);
         let threshold = self.threshold;
-        match Job::spawn(ctx, "reindex", move |_| recording.with_threshold(threshold)) {
-            Ok(job) => self.reindex = Some(job),
-            Err(error) => self.report_error(format!("Cannot rebuild the index: {error}.")),
+        if recording.flight.threshold() == threshold {
+            self.reindex.cancel();
+            return;
         }
+        let started = self.reindex.start(ctx, move |control| {
+            recording.with_threshold(threshold, control)
+        });
+        if let Err(error) = started {
+            self.abandon_reindex(&format!("Cannot rebuild the index: {error}."));
+        }
+    }
+
+    fn abandon_reindex(&mut self, reason: &str) {
+        if let Some(session) = &self.session {
+            self.threshold = session.flight().threshold();
+            self.threshold_draft = self.threshold.as_millis();
+        }
+        self.report_error(format!("{reason} The gap threshold is unchanged."));
     }
 
     fn report_error(&mut self, text: String) {
@@ -237,36 +253,31 @@ impl FlightScope {
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if let Some(import) = self.import.take() {
-            match import.job.poll() {
-                Progress::Running => {
+        match self.import.poll(ctx) {
+            Ok(Progress::Running) => {
+                if self.import.is_active() {
                     ctx.request_repaint_after_secs(0.05);
-                    self.import = Some(import);
-                }
-                Progress::Finished(Ok(recording)) => self.adopt(ctx, frame, recording),
-                Progress::Finished(Err(error)) => self.report_error(error.to_string()),
-                Progress::Crashed => {
-                    self.report_error(
-                        "The import stopped unexpectedly. Open the file again.".into(),
-                    );
                 }
             }
+            Ok(Progress::Finished(Ok(recording))) => self.adopt(ctx, frame, recording),
+            Ok(Progress::Finished(Err(error))) => self.report_error(error.to_string()),
+            Ok(Progress::Crashed) => {
+                self.report_error("The import stopped unexpectedly. Open the file again.".into());
+            }
+            Err(error) => self.report_error(format!("Cannot start the import: {error}.")),
         }
-        if let Some(job) = self.reindex.take() {
-            match job.poll() {
-                Progress::Running => self.reindex = Some(job),
-                Progress::Finished(recording) => {
-                    self.generation += 1;
-                    if let Some(session) = &mut self.session {
-                        session.recording = Arc::new(recording);
-                        session.generation = self.generation;
-                    }
-                    self.upload_route(frame);
+        match self.reindex.poll(ctx) {
+            Ok(Progress::Running | Progress::Finished(Err(Cancelled))) => {}
+            Ok(Progress::Finished(Ok(recording))) => {
+                self.generation += 1;
+                if let Some(session) = &mut self.session {
+                    session.recording = Arc::new(recording);
+                    session.generation = self.generation;
                 }
-                Progress::Crashed => {
-                    self.report_error("The gap index could not be rebuilt.".into());
-                }
+                self.upload_route(frame);
             }
+            Ok(Progress::Crashed) => self.abandon_reindex("The gap index could not be rebuilt."),
+            Err(error) => self.abandon_reindex(&format!("Cannot rebuild the index: {error}.")),
         }
         if let Some(job) = self.export.take() {
             match job.poll() {
@@ -279,6 +290,12 @@ impl FlightScope {
                             format::count(summary.rows as u64),
                             summary.path.display()
                         ),
+                    });
+                }
+                Progress::Finished(Err(ExportError::Cancelled)) => {
+                    self.notice = Some(Notice {
+                        tone: Tone::Info,
+                        text: ExportError::Cancelled.to_string(),
                     });
                 }
                 Progress::Finished(Err(error)) => self.report_error(error.to_string()),
@@ -309,7 +326,7 @@ impl FlightScope {
     }
 
     fn adopt(&mut self, ctx: &egui::Context, frame: &eframe::Frame, recording: Recording) {
-        self.reindex = None;
+        self.reindex.cancel();
         self.generation += 1;
         let title = format!("{} - FlightScope", recording.name);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -373,17 +390,21 @@ impl FlightScope {
     }
 
     fn activity(&self) -> Option<Activity> {
-        if let Some(import) = &self.import {
-            let share = import.total_bytes.map(|total| {
-                (import.job.bytes_processed() as f64 / total.max(1) as f64).min(1.0) as f32
+        if self.import.is_active() {
+            let share = self.source.total_bytes.map(|total| {
+                (self.import.bytes_processed() as f64 / total.max(1) as f64).min(1.0) as f32
             });
             return Some(Activity {
-                label: import.label.clone(),
+                label: self.source.label.clone(),
                 share,
             });
         }
-        self.export.as_ref().map(|_| Activity {
-            label: "Exporting".to_owned(),
+        self.export.as_ref().map(|export| Activity {
+            label: if export.is_cancelled() {
+                "Cancelling the export".to_owned()
+            } else {
+                "Exporting".to_owned()
+            },
             share: None,
         })
     }
@@ -413,16 +434,15 @@ impl FlightScope {
     fn cancel(&mut self) {
         if self.help_open {
             self.help_open = false;
-        } else if self.import.take().is_some() {
+        } else if self.import.cancel() {
             self.notice = Some(Notice {
                 tone: Tone::Info,
                 text: "Import cancelled.".to_owned(),
             });
-        } else if self.export.take().is_some() {
-            self.notice = Some(Notice {
-                tone: Tone::Info,
-                text: ExportError::Cancelled.to_string(),
-            });
+        } else if let Some(export) = &self.export
+            && !export.is_cancelled()
+        {
+            export.cancel();
         } else if self.notice.take().is_none()
             && let Some(session) = &mut self.session
         {
@@ -490,7 +510,10 @@ impl FlightScope {
     }
 
     fn show_viewport(&mut self, ui: &mut Ui, frame: &eframe::Frame, actions: &mut Vec<Action>) {
-        let loading = self.import.as_ref().map(|import| import.label.as_str());
+        let loading = self
+            .import
+            .is_active()
+            .then_some(self.source.label.as_str());
         let Some(session) = &mut self.session else {
             toolbar::empty_state(ui, loading, actions);
             return;
@@ -590,12 +613,14 @@ impl eframe::App for FlightScope {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.accept_drops(&ctx);
-        self.poll_jobs(&ctx, frame);
         self.advance_playback(&ctx);
         self.actions.extend(shortcuts(&ctx));
         while let Some(action) = self.actions.pop_front() {
             self.perform(&ctx, action);
         }
+        // Input refers to the last frame, so Escape cancels what has just finished unnoticed
+        // instead of dismissing its result.
+        self.poll_jobs(&ctx, frame);
 
         let previous_hover = self
             .session

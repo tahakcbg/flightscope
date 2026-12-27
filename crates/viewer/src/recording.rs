@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use flightscope_core::{
-    Channel, Flight, FlightLog, GapThreshold, ImportError, JobControl, Playback, Pyramid,
-    SAMPLE_FLIGHT, TimeWindow, import, open,
+    Cancelled, Channel, Flight, FlightLog, GapThreshold, ImportError, JobControl, Playback,
+    Pyramid, SAMPLE_FLIGHT, TimeWindow, import, open,
 };
 
 use glam::Vec2;
@@ -36,31 +36,43 @@ impl Recording {
             }
             None => (import(SAMPLE_FLIGHT, control)?, SAMPLE_NAME.to_owned()),
         };
-        Ok(Self::new(name, log, threshold))
+        Ok(Self::new(name, log, threshold, control)?)
     }
 
-    fn new(name: String, log: FlightLog, threshold: GapThreshold) -> Self {
+    fn new(
+        name: String,
+        log: FlightLog,
+        threshold: GapThreshold,
+        control: &JobControl,
+    ) -> Result<Self, Cancelled> {
         let altitude = Arc::new(Pyramid::new(log.channel(Channel::Altitude)));
         let speed = Arc::new(Pyramid::new(log.channel(Channel::Speed)));
+        control.checkpoint()?;
         let flight = Flight::new(Arc::new(log), threshold);
-        Self {
+        control.checkpoint()?;
+        Ok(Self {
             name,
             route: Route::new(&flight),
             flight,
             altitude,
             speed,
-        }
+        })
     }
 
-    pub fn with_threshold(&self, threshold: GapThreshold) -> Self {
+    pub fn with_threshold(
+        &self,
+        threshold: GapThreshold,
+        control: &JobControl,
+    ) -> Result<Self, Cancelled> {
         let flight = Flight::new(Arc::clone(self.flight.log()), threshold);
-        Self {
+        control.checkpoint()?;
+        Ok(Self {
             name: self.name.clone(),
             route: Route::new(&flight),
             flight,
             altitude: Arc::clone(&self.altitude),
             speed: Arc::clone(&self.speed),
-        }
+        })
     }
 
     pub fn log(&self) -> &FlightLog {

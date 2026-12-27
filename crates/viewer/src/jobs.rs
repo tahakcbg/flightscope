@@ -33,9 +33,7 @@ impl<T: Send + 'static> Job<T> {
             .spawn(move || {
                 let repaint = repaint;
                 let outcome = work(&worker_control);
-                if !worker_control.is_cancelled() {
-                    let _ = sender.send(outcome);
-                }
+                let _ = sender.send(outcome);
                 drop(sender);
                 drop(repaint);
             })?;
@@ -60,6 +58,15 @@ impl<T> Job<T> {
         self.control.bytes_processed()
     }
 
+    /// Returns false when the work has already taken effect and its outcome stands.
+    pub fn cancel(&self) -> bool {
+        self.control.cancel()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.control.is_cancelled()
+    }
+
     pub fn cancel_and_wait(mut self) {
         self.control.cancel();
         if let Some(worker) = self.worker.take() {
@@ -74,6 +81,83 @@ impl<T> Drop for Job<T> {
     }
 }
 
+type Work<T> = Box<dyn FnOnce(&JobControl) -> T + Send>;
+
+const MAX_WORKERS: usize = 2;
+
+/// Runs only the newest request. Older ones are cancelled and their outcomes discarded, and a
+/// request waits while two workers are still running, so rapid changes cannot pile up threads.
+pub struct Latest<T> {
+    name: &'static str,
+    workers: Vec<Job<T>>,
+    waiting: Option<Work<T>>,
+}
+
+impl<T: Send + 'static> Latest<T> {
+    pub fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            workers: Vec::new(),
+            waiting: None,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&JobControl) -> T + Send + 'static,
+    ) -> io::Result<()> {
+        self.cancel();
+        if self.workers.len() < MAX_WORKERS {
+            self.workers.push(Job::spawn(ctx, self.name, work)?);
+        } else {
+            self.waiting = Some(Box::new(work));
+        }
+        Ok(())
+    }
+
+    /// Returns whether there was a request to cancel.
+    pub fn cancel(&mut self) -> bool {
+        let was_active = self.is_active();
+        self.waiting = None;
+        for job in &self.workers {
+            job.cancel();
+        }
+        was_active
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.waiting.is_some() || self.current().is_some()
+    }
+
+    pub fn bytes_processed(&self) -> u64 {
+        self.current().map_or(0, Job::bytes_processed)
+    }
+
+    fn current(&self) -> Option<&Job<T>> {
+        self.workers.iter().find(|job| !job.is_cancelled())
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) -> io::Result<Progress<T>> {
+        let mut newest = Progress::Running;
+        self.workers.retain(|job| match job.poll() {
+            Progress::Running => true,
+            outcome => {
+                if !job.is_cancelled() {
+                    newest = outcome;
+                }
+                false
+            }
+        });
+        if self.workers.len() < MAX_WORKERS
+            && let Some(work) = self.waiting.take()
+        {
+            self.workers.push(Job::spawn(ctx, self.name, work)?);
+        }
+        Ok(newest)
+    }
+}
+
 struct RepaintOnDrop(egui::Context);
 
 impl Drop for RepaintOnDrop {
@@ -84,6 +168,8 @@ impl Drop for RepaintOnDrop {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
@@ -120,6 +206,68 @@ mod tests {
         worker_stopped
             .recv_timeout(Duration::from_secs(10))
             .unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_job_still_reports_how_it_ended() {
+        let job = Job::spawn(&egui::Context::default(), "commits", |control| {
+            while !control.is_cancelled() {
+                thread::yield_now();
+            }
+            control.commit()
+        })
+        .unwrap();
+        assert!(job.cancel());
+        assert_eq!(wait(&job), Some(false));
+    }
+
+    #[test]
+    fn only_the_newest_request_is_delivered_by_two_workers() {
+        let ctx = egui::Context::default();
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut latest = Latest::new("latest");
+        for request in 0..100 {
+            let (running, most) = (Arc::clone(&running), Arc::clone(&most));
+            let gate = Arc::clone(&gate);
+            latest
+                .start(&ctx, move |_| {
+                    most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let _ = gate.lock().unwrap().recv();
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    request
+                })
+                .unwrap();
+            assert!(latest.is_active());
+            assert!(matches!(latest.poll(&ctx).unwrap(), Progress::Running));
+        }
+        assert_eq!(latest.workers.len(), MAX_WORKERS);
+        drop(release);
+        let delivered = loop {
+            match latest.poll(&ctx).unwrap() {
+                Progress::Running => thread::yield_now(),
+                Progress::Finished(request) => break request,
+                Progress::Crashed => panic!("no worker panics"),
+            }
+        };
+        assert_eq!(delivered, 99);
+        assert!(!latest.is_active());
+        assert!(most.load(Ordering::SeqCst) <= MAX_WORKERS);
+    }
+
+    #[test]
+    fn a_cancelled_request_never_starts_or_arrives() {
+        let ctx = egui::Context::default();
+        let mut latest = Latest::new("cancelled");
+        assert!(!latest.cancel());
+        latest.start(&ctx, |_| 1).unwrap();
+        assert!(latest.cancel());
+        while !latest.workers.is_empty() {
+            assert!(matches!(latest.poll(&ctx).unwrap(), Progress::Running));
+            thread::yield_now();
+        }
     }
 
     #[test]
