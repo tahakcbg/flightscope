@@ -174,7 +174,8 @@ impl Camera {
         if high.is_finite() && low.is_finite() {
             let center = (high - low) * 0.5 * tangent;
             self.target = right * center.x + up * center.y;
-            self.distance = ((high + low) * 0.5).max_element();
+            let nearest = support(across, Vec2::new(0.0, toward));
+            self.distance = ((high + low) * 0.5).max_element().max(nearest / 0.98);
         }
         self.distance = self.clamped_distance(self.distance);
         self
@@ -530,6 +531,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_route_along_the_line_of_sight_stays_in_front_of_the_camera() {
+        let back = Camera::preset(Projection::Perspective, 50.0).back();
+        let points: Vec<Vec3> = (-50..=50).map(|metre| back * metre as f32).collect();
+        let mut silhouette = SilhouetteBuilder::new(Projection::Perspective, 50.0);
+        points.iter().for_each(|&point| silhouette.add(point));
+        let camera = Camera::fitted(&silhouette.finish(), 50.0, VIEWPORT);
+        assert!(
+            points
+                .iter()
+                .all(|&point| camera.project(point, VIEWPORT).is_some())
+        );
     }
 
     #[test]

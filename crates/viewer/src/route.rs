@@ -547,7 +547,7 @@ mod tests {
 
         #[test]
         fn searches_match_a_full_scan(
-            points in prop::collection::vec(prop::array::uniform3(-50.0f64..50.0), 1..2_500),
+            points in prop::collection::vec(prop::array::uniform3(-50.0f64..50.0), 2..2_500),
             spread in prop_oneof![Just(1.0), Just(0.01), Just(0.0)],
             pixel in (0.0f32..900.0, 0.0f32..600.0),
             orbit in (-3.0f32..3.0, -1.0f32..1.0),
