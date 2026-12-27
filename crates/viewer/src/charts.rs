@@ -133,8 +133,7 @@ impl CachedTrace {
                 .runs()
                 .filter(|run| run.len() == 1)
                 .map(|run| run[0]);
-            let columns = columns_of(&mut alone);
-            push_fill(&mut self.shapes, &columns, column);
+            push_bars(&mut self.shapes, &columns_of(&mut alone), area.left());
         }
         for run in self.trace.runs() {
             if run.len() > 1 {
@@ -146,7 +145,8 @@ impl CachedTrace {
                     self.shapes.push(Shape::line(points.collect(), stroke));
                 }
             }
-            if self.detail == Detail::Samples || run.len() == 1 {
+            let is_barred = matches!(self.detail, Detail::Range(_));
+            if self.detail == Detail::Samples || (run.len() == 1 && !is_barred) {
                 let (radius, color) = if spacing >= DOT_SPACING {
                     (2.5, theme::TEXT)
                 } else {
@@ -175,26 +175,36 @@ fn spans(points: impl Iterator<Item = Pos2>) -> Vec<(f32, Rangef)> {
     columns
 }
 
-/// Fills the range in every column. Columns further apart than neighbours stay apart.
-fn push_fill(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], column: f32) {
-    let mut fill = Mesh::default();
-    let mut last_x = f32::NEG_INFINITY;
-    for &(x, span) in columns {
-        let next = fill.vertices.len() as u32;
-        fill.colored_vertex(pos2(x, span.min), theme::ENVELOPE_FILL);
-        fill.colored_vertex(pos2(x, span.max), theme::ENVELOPE_FILL);
-        if x - last_x < column * 2.5 {
-            fill.add_triangle(next - 2, next - 1, next);
-            fill.add_triangle(next - 1, next, next + 1);
-        }
-        last_x = x;
+/// Bars with space between them from the lowest to the highest of unconnected samples, so that they
+/// read neither as a line nor as an area.
+fn push_bars(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], left: f32) {
+    const SPACING: f32 = 4.0;
+    let bars = spans(columns.iter().flat_map(|&(x, span)| {
+        let bar = ((x - left) / SPACING).floor() + 0.5;
+        [span.min, span.max].map(|y| pos2(left + bar * SPACING, y))
+    }));
+    for (x, span) in bars {
+        shapes.push(Shape::vline(x, span, Stroke::new(1.5, theme::ROUTE_AHEAD)));
+        shapes.extend([span.min, span.max].map(|y| {
+            let end = Rect::from_center_size(pos2(x, y), vec2(2.0, 2.0));
+            Shape::rect_filled(end, 0, theme::ROUTE)
+        }));
     }
-    shapes.push(Shape::mesh(fill));
 }
 
 /// Fills the space between the lowest and the highest point of every column and outlines it.
 fn push_range(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], stroke: Stroke) {
-    push_fill(shapes, columns, f32::INFINITY);
+    let mut fill = Mesh::default();
+    for &(x, span) in columns {
+        let next = fill.vertices.len() as u32;
+        fill.colored_vertex(pos2(x, span.min), theme::ENVELOPE_FILL);
+        fill.colored_vertex(pos2(x, span.max), theme::ENVELOPE_FILL);
+        if next > 0 {
+            fill.add_triangle(next - 2, next - 1, next);
+            fill.add_triangle(next - 1, next, next + 1);
+        }
+    }
+    shapes.push(Shape::mesh(fill));
     for edge in [|span: Rangef| span.min, |span: Rangef| span.max] {
         let edge = columns.iter().map(|&(x, span)| pos2(x, edge(span)));
         shapes.push(Shape::line(edge.collect(), stroke));
@@ -220,10 +230,16 @@ impl ValueAxis {
         let headroom = f64::from(24.0 / pixels.span().max(48.0)) * span.max(margin);
         let (min, max) = (low - margin, high + margin + headroom);
         let rows = f64::from((pixels.span() / 24.0).max(1.0));
+        let mut step = format::nice_step((max - min) / rows);
+        for _ in 0..3 {
+            if format::ticks(min, max, step).count() < 2 {
+                step = format::nice_step(step * 0.4);
+            }
+        }
         Self {
             min,
             max,
-            step: format::nice_step((max - min) / rows),
+            step,
             pixels,
         }
     }
@@ -296,6 +312,9 @@ impl Charts {
             let value = session.elapsed(session.cursor_ms()) as f64 / 1000.0;
             let response = plot_area(ui, area, plot.title(), &label, value);
             interact(ui, session, &axis, &response, actions);
+            if response.has_focus() {
+                theme::focus_ring(ui.painter(), area.shrink(3.0));
+            }
         }
         for area in [upper, lower] {
             label_gaps(ui.painter(), &axis, area, &self.bands);
@@ -478,15 +497,14 @@ impl PlotFrame<'_> {
         for value in format::ticks(value_axis.min, value_axis.max, value_axis.step) {
             let y = value_axis.y_of(value);
             painter.hline(area.x_range(), y, Stroke::new(1.0, theme::GRID));
-            if y > area.top() + 6.0 && y < area.bottom() - 4.0 {
-                painter.text(
-                    pos2(area.left() - theme::SPACE_2, y),
-                    Align2::RIGHT_CENTER,
-                    format::tick(value, value_axis.step),
-                    theme::label(),
-                    theme::TEXT_FAINT,
-                );
-            }
+            let inside = y.clamp(area.top() + 6.0, area.bottom() - 4.0);
+            painter.text(
+                pos2(area.left() - theme::SPACE_2, inside),
+                Align2::RIGHT_CENTER,
+                format::tick(value, value_axis.step),
+                theme::label(),
+                theme::TEXT_FAINT,
+            );
         }
         let clipped = painter.with_clip_rect(area);
         for (x, _) in time_ticks(session, axis, tick_step) {

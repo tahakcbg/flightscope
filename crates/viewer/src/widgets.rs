@@ -156,6 +156,19 @@ pub fn text_in(
     place
 }
 
+/// How much room buttons with these captions take in a row.
+pub fn row_width(ui: &Ui, captions: &[&str], spacing: f32) -> f32 {
+    let padding = ui.spacing().button_padding.x * 2.0;
+    let width = |caption: &&str| {
+        let text = (*caption).to_owned();
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, theme::body(), theme::TEXT);
+        galley.size().x.ceil() + padding + spacing
+    };
+    captions.iter().map(width).sum()
+}
+
 pub fn divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(theme::SPACE_2, 16.0), Sense::hover());
     ui.painter().vline(

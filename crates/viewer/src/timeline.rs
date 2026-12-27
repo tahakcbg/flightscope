@@ -1,6 +1,6 @@
 use eframe::egui::{
-    Align, Align2, ComboBox, FontId, Key, Layout, Margin, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    Align2, ComboBox, FontId, Key, Margin, Painter, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextEdit, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use flightscope_core::{GapBand, SPEEDS};
 
@@ -10,7 +10,7 @@ use crate::format;
 use crate::recording::Session;
 use crate::theme;
 use crate::time_axis::TimeAxis;
-use crate::widgets::{Icon, divider, icon_button, plot_area};
+use crate::widgets::{Icon, divider, icon_button, plot_area, row_width};
 
 const TRACK_HEIGHT: f32 = 22.0;
 
@@ -59,6 +59,9 @@ impl Timeline {
             let missing = axis.x_of(band.left_ms)..=axis.x_of(band.right_ms);
             let missing = Rect::from_x_y_ranges(missing, recorded.y_range());
             painter.rect_filled(missing, 0, theme::CANVAS);
+            if band.gaps > 1 {
+                draw_scattered(painter, missing, cursor);
+            }
         }
         draw_gap_bands(painter, &axis, track, &self.bands);
         draw_selection(painter, session, &axis, track);
@@ -112,12 +115,10 @@ impl Timeline {
         divider(ui);
         let space = ui.available_width() - INTERVAL_WIDTH;
         self.clock(ui, session, space, actions);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.available_width() + 1.0 < INTERVAL_WIDTH && ui.cursor().right() - from < 900.0 {
-                return;
-            }
+        let left = ui.available_width();
+        if left + 1.0 >= INTERVAL_WIDTH || ui.max_rect().right() - from >= 900.0 {
             interval_controls(ui, session, actions);
-        });
+        }
     }
 
     /// The current time, which turns into a field to type another one.
@@ -190,6 +191,23 @@ impl Timeline {
     }
 }
 
+/// Samples with gaps between them that are too close together to tell apart.
+fn draw_scattered(painter: &Painter, rect: Rect, cursor: f32) {
+    const SPACING: f32 = 4.0;
+    let ticks = (rect.width() / SPACING).ceil() as usize;
+    for tick in 0..ticks {
+        let x = rect.left() + (tick as f32 + 0.5) * SPACING;
+        let color = if x < cursor {
+            theme::ROUTE
+        } else {
+            theme::ROUTE_AHEAD
+        };
+        if x < rect.right() {
+            painter.vline(x, rect.y_range(), Stroke::new(1.5, color));
+        }
+    }
+}
+
 fn controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     let mut button = |ui: &mut Ui, icon, label, shortcut, action| {
         if icon_button(ui, icon, label, shortcut).clicked() {
@@ -247,7 +265,23 @@ fn controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
 }
 
 fn interval_controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-    ui.add_space(theme::SPACE_2);
+    let spacing = ui.spacing().item_spacing.x;
+    let buttons = row_width(ui, &["Set start", "Set end", "Show all"], spacing);
+    let width = buttons + theme::SPACE_2 + spacing + theme::SPACE_2;
+    ui.add_space((ui.available_width() - width).max(0.0));
+    for (name, hint, action) in [
+        (
+            "Set start",
+            "Start the interval here  (I)",
+            Action::MarkStart,
+        ),
+        ("Set end", "End the interval here  (O)", Action::MarkEnd),
+    ] {
+        if ui.button(name).on_hover_text(hint).clicked() {
+            actions.push(action);
+        }
+    }
+    divider(ui);
     let zoomed = session.window != session.full;
     let show_all = ui.add_enabled(zoomed, eframe::egui::Button::new("Show all"));
     if show_all
@@ -255,20 +289,5 @@ fn interval_controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) 
         .clicked()
     {
         actions.push(Action::ShowAll);
-    }
-    divider(ui);
-    if ui
-        .button("Set end")
-        .on_hover_text("End the interval here  (O)")
-        .clicked()
-    {
-        actions.push(Action::MarkEnd);
-    }
-    if ui
-        .button("Set start")
-        .on_hover_text("Start the interval here  (I)")
-        .clicked()
-    {
-        actions.push(Action::MarkStart);
     }
 }
