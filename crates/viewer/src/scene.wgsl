@@ -182,7 +182,9 @@ fn line_fragment(in: LineVertex) -> @location(0) vec4f {
     if scene.has_ramp != 0u {
         return ramp(in.value);
     }
-    return faded(select(scene.route_ahead, scene.route, in.along < in.played_until), in.depth);
+    // Fading as much as the ground does would make flown parts look like parts ahead.
+    let color = select(scene.route_ahead, scene.route, in.along < in.played_until);
+    return mix(color, faded(color, in.depth), 0.35);
 }
 
 struct FloorVertex {

@@ -88,7 +88,8 @@ enum Dialog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Tone {
     Error,
-    Info,
+    Done,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,8 +147,9 @@ pub struct FlightScope {
     dialog: Option<Dialog>,
     notices: Notices,
     help_open: bool,
-    /// The log and threshold for which the reader turned a wider one down.
-    kept_threshold: Option<(usize, GapThreshold)>,
+    /// The threshold for which the reader turned a wider one down.
+    kept_threshold: Option<GapThreshold>,
+    was_typing: bool,
     welcome: Welcome,
     charts: Charts,
     timeline: Timeline,
@@ -180,6 +182,7 @@ impl FlightScope {
             notices: Notices::default(),
             help_open: false,
             kept_threshold: None,
+            was_typing: false,
             welcome: Welcome::default(),
             charts: Charts::default(),
             timeline: Timeline::default(),
@@ -205,12 +208,11 @@ impl FlightScope {
     }
 
     pub fn open(&mut self, ctx: &egui::Context, source: Source) {
-        let threshold = self.threshold;
         self.notices.clear(Topic::Import);
         self.source = (source.clone(), source.total_bytes());
         let device = self.device.clone();
         let started = self.import.start(ctx, move |control| {
-            Recording::load(source, threshold, device.as_ref(), control)
+            Recording::load(source, GapThreshold::default(), device.as_ref(), control)
         });
         if let Err(error) = started {
             self.report_error(Topic::Import, format!("Cannot start the import: {error}."));
@@ -314,11 +316,11 @@ impl FlightScope {
                 Progress::Finished(Ok(summary)) => {
                     let rows = format::count(summary.rows as u64);
                     let text = format!("Exported {rows} samples to {}", summary.path.display());
-                    self.notices.report(Topic::Export, Tone::Info, text);
+                    self.notices.report(Topic::Export, Tone::Done, text);
                 }
                 Progress::Finished(Err(error)) => {
                     let tone = match error {
-                        ExportError::Cancelled => Tone::Info,
+                        ExportError::Cancelled => Tone::Cancelled,
                         _ => Tone::Error,
                     };
                     self.notices.report(Topic::Export, tone, error.to_string());
@@ -351,17 +353,18 @@ impl FlightScope {
         }
     }
 
+    /// Shows a recording with its own gap threshold: one that suits a slow recorder would hide gaps
+    /// in the next log.
     fn adopt(&mut self, ctx: &egui::Context, recording: Recording) {
         self.reindex.cancel();
         self.generation += 1;
         let title = format!("{} - FlightScope", recording.source.name());
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        let stale_threshold = recording.flight.threshold() != self.threshold;
+        self.threshold = recording.flight.threshold();
+        self.inspector.threshold_draft = self.threshold.as_millis();
+        self.kept_threshold = None;
         self.session = Some(Session::new(recording, self.generation));
         self.redraw_route();
-        if stale_threshold {
-            self.start_reindex(ctx);
-        }
     }
 
     fn redraw_route(&mut self) {
@@ -465,7 +468,7 @@ impl FlightScope {
             self.help_open = false;
         } else if self.import.cancel() {
             self.notices
-                .report(Topic::Import, Tone::Info, "Import cancelled");
+                .report(Topic::Import, Tone::Cancelled, "Import cancelled");
         } else if let Some(export) = &self.export
             && !export.is_cancelled()
         {
@@ -513,12 +516,15 @@ impl FlightScope {
         let mut dismissed = None;
         Panel::top("notices").frame(bar_frame()).show(ui, |ui| {
             for notice in &self.notices.0 {
-                let (title, color) = match notice.tone {
-                    Tone::Error => ("Error", theme::ERROR),
-                    Tone::Info => ("Done", theme::TEXT_SOFT),
+                let title = match notice.tone {
+                    Tone::Error => Some(("Error", theme::ERROR)),
+                    Tone::Done => Some(("Done", theme::TEXT_SOFT)),
+                    Tone::Cancelled => None,
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).font(theme::strong()).color(color));
+                    if let Some((title, color)) = title {
+                        ui.label(RichText::new(title).font(theme::strong()).color(color));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let button = ui.button("Dismiss").on_hover_text("Dismiss  (Esc)");
                         if button.clicked() {
@@ -548,7 +554,7 @@ impl FlightScope {
             return;
         };
         let current = flight.threshold();
-        if self.kept_threshold == Some((Arc::as_ptr(flight.log()) as usize, current)) {
+        if self.kept_threshold == Some(current) {
             return;
         }
         let milliseconds =
@@ -560,8 +566,7 @@ impl FlightScope {
                         .button(format!("Keep {}", milliseconds(current)))
                         .clicked()
                     {
-                        let log = Arc::as_ptr(flight.log()) as usize;
-                        self.kept_threshold = Some((log, current));
+                        self.kept_threshold = Some(current);
                     }
                     if ui.button(format!("Use {}", milliseconds(wider))).clicked() {
                         actions.push(Action::SetThreshold(wider));
@@ -603,7 +608,7 @@ impl FlightScope {
             return;
         }
         session.resize_viewport(glam::Vec2::new(rect.width(), rect.height()));
-        let picked = viewport::interact(ui, rect, session, actions);
+        let (picked, has_focus) = viewport::interact(ui, rect, session, actions);
         let grid_step = viewport::grid_step(session);
         let mut labels = Labels::new(rect);
         let recording = &session.recording;
@@ -653,7 +658,7 @@ impl FlightScope {
                 egui::Align2::CENTER_CENTER,
                 reason,
                 theme::body(),
-                theme::GAP,
+                theme::ERROR,
             );
             return;
         }
@@ -665,6 +670,9 @@ impl FlightScope {
             labels,
         }
         .draw(picked);
+        if has_focus {
+            theme::focus_ring(ui.painter(), rect.shrink(3.0));
+        }
     }
 }
 
@@ -673,7 +681,9 @@ impl eframe::App for FlightScope {
         let ctx = ui.ctx().clone();
         self.accept_drops(&ctx);
         self.advance_playback(&ctx);
-        self.actions.extend(keys::shortcuts(&ctx, self.help_open));
+        let was_typing = std::mem::replace(&mut self.was_typing, ctx.text_edit_focused());
+        self.actions
+            .extend(keys::shortcuts(&ctx, self.help_open, was_typing));
         while let Some(action) = self.actions.pop_front() {
             self.perform(&ctx, action);
         }
@@ -774,7 +784,7 @@ fn show_drop_target(ctx: &egui::Context) {
     painter.rect_stroke(
         rect.shrink(12.0),
         0,
-        Stroke::new(2.0, theme::ROUTE),
+        Stroke::new(2.0, theme::TEXT),
         egui::StrokeKind::Inside,
     );
     painter.text(

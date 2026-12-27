@@ -12,7 +12,7 @@ use crate::theme;
 use crate::widgets::{Field, Status, section, text_in};
 
 const ROW_HEIGHT: f32 = 24.0;
-const READING_HEIGHT: f32 = 224.0;
+const READING_HEIGHT: f32 = 240.0;
 const PLACES: usize = 2;
 
 pub struct Inspector {
@@ -84,6 +84,11 @@ impl Inspector {
         }
     }
 
+    fn estimate(&self, value: f64, status: Status) -> String {
+        let sign = if status == Status::Estimated { "~" } else { "" };
+        format!("{sign}{}", self.number(value))
+    }
+
     fn reading(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         let flight = session.flight();
         let cursor = session.cursor_ms();
@@ -107,9 +112,9 @@ impl Inspector {
             return;
         };
         ui.columns(2, |columns| {
-            let altitude = self.number(sample.altitude_m);
+            let altitude = self.estimate(sample.altitude_m, status);
             readout(&mut columns[0], "Altitude", &altitude, "m", status.color());
-            let speed = self.number(sample.speed_mps);
+            let speed = self.estimate(sample.speed_mps, status);
             readout(
                 &mut columns[1],
                 "Horizontal speed",
@@ -120,20 +125,28 @@ impl Inspector {
         });
         ui.add_space(theme::SPACE_2);
         for (label, value) in [("East", sample.east_m), ("North", sample.north_m)] {
-            Field::new(label, &self.number(value), "m").show(ui);
+            Field::new(label, &self.estimate(value, status), "m")
+                .colored(status.color())
+                .show(ui);
         }
         let travel = flight.travel(cursor);
         let track = travel.and_then(|travel| travel.track_deg()).map_or_else(
             || "—".to_owned(),
             |track| format!("{:03.0}", track.round() % 360.0),
         );
-        Field::new("Track over ground", &track, "°").show(ui);
         let climb = travel.map_or_else(
             || "—".to_owned(),
             |travel| format::signed(travel.up_mps, PLACES),
         );
-        Field::new("Climb", &climb, "m/s").show(ui);
         Field::new("Log time", &cursor.to_string(), "ms").show(ui);
+        let derived = RichText::new("From the neighbouring samples").small();
+        ui.add_space(theme::SPACE_1);
+        ui.label(derived.color(theme::TEXT_FAINT));
+        for (label, value, unit) in [("Track over ground", track, "°"), ("Climb", climb, "m/s")] {
+            Field::new(label, &value, unit)
+                .colored(theme::TEXT_SOFT)
+                .show(ui);
+        }
         ui.horizontal(|ui| {
             let source = if status == Status::Observed {
                 format!("Line {} of the file", format::count(log.line(left).into()))
@@ -160,9 +173,7 @@ impl Inspector {
         let button = Button::selectable(self.full_precision, text)
             .frame_when_inactive(true)
             .min_size(vec2(0.0, 20.0));
-        let button = ui
-            .add(button)
-            .on_hover_text("Show numbers exactly as they are stored");
+        let button = ui.add(button).on_hover_text("Show every digit");
         if button.clicked() {
             self.full_precision = !self.full_precision;
         }

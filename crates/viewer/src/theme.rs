@@ -18,7 +18,6 @@ pub const TEXT_SOFT: Color32 = Color32::from_rgb(168, 179, 186);
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(134, 146, 154);
 pub const ROUTE: Color32 = Color32::from_rgb(82, 206, 224);
 pub const ROUTE_AHEAD: Color32 = Color32::from_rgb(45, 110, 122);
-pub const ENVELOPE: Color32 = Color32::from_rgb(60, 152, 168);
 pub const ENVELOPE_FILL: Color32 = Color32::from_rgb(24, 58, 65);
 pub const SHADOW: Color32 = Color32::from_rgb(52, 62, 68);
 pub const CASING: Color32 = Color32::from_rgb(98, 109, 117);
@@ -140,12 +139,13 @@ fn apply(style: &mut egui::Style) {
     visuals.widgets.noninteractive = control(PANEL, LINE, TEXT);
     visuals.widgets.inactive = control(CONTROL, CONTROL, TEXT);
     visuals.widgets.hovered = control(CONTROL_HOVER, GRID_MAJOR, TEXT);
-    visuals.widgets.active = control(CONTROL_ACTIVE, ROUTE, TEXT);
+    visuals.widgets.active = control(CONTROL_ACTIVE, TEXT_SOFT, TEXT);
     visuals.widgets.open = control(CONTROL_HOVER, GRID_MAJOR, TEXT);
 }
 
 pub fn focus_ring(painter: &Painter, rect: Rect) {
-    painter.rect_stroke(rect, RADIUS, Stroke::new(1.5, ROUTE), StrokeKind::Outside);
+    let stroke = Stroke::new(1.5, TEXT);
+    painter.rect_stroke(rect.expand(1.5), RADIUS, stroke, StrokeKind::Outside);
 }
 
 /// The one light control of a screen.
@@ -181,6 +181,16 @@ pub fn pill(painter: &Painter, anchor: egui::Pos2, align: Align2, galley: Arc<Ga
     let rect = align.anchor_size(anchor, galley.size() + vec2(12.0, 4.0));
     painter.rect_filled(rect, RADIUS, CONTROL_ACTIVE);
     painter.galley(rect.min + vec2(6.0, 2.0), galley, TEXT);
+}
+
+/// Text that stays readable on the route without hiding more of it than the letters do.
+pub fn outlined(painter: &Painter, place: egui::Pos2, galley: &Arc<Galley>, color: Color32) {
+    for x in [-1.5, 0.0, 1.5] {
+        for y in [-1.5, 0.0, 1.5] {
+            painter.galley_with_override_text_color(place + vec2(x, y), Arc::clone(galley), CANVAS);
+        }
+    }
+    painter.galley(place, Arc::clone(galley), color);
 }
 
 pub fn backed_text(
@@ -247,7 +257,7 @@ mod tests {
             assert!(contrast(pair[0], pair[1]) >= 1.1, "{pair:?}");
         }
         for surface in steps {
-            assert!(contrast(ROUTE, surface) >= 3.0, "{surface:?}");
+            assert!(contrast(TEXT, surface) >= 3.0, "{surface:?}");
         }
     }
 
@@ -276,7 +286,7 @@ mod tests {
 
     #[test]
     fn data_marks_stand_out_from_the_canvas() {
-        for mark in [ROUTE, ROUTE_AHEAD, ENVELOPE, GAP, CURSOR] {
+        for mark in [ROUTE, ROUTE_AHEAD, GAP, CURSOR] {
             let ratio = contrast(mark, CANVAS);
             assert!(ratio >= 3.0, "{mark:?} is {ratio:.2}");
         }

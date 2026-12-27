@@ -124,7 +124,6 @@ impl Recording {
         self.flight.log()
     }
 
-    /// The values at both ends of the colour scale.
     /// Why the route cannot show these colours, if it cannot.
     pub fn refusal(&self, coloring: Coloring) -> Option<&'static str> {
         if coloring != Coloring::Speed {
@@ -138,6 +137,7 @@ impl Recording {
         }
     }
 
+    /// The values at both ends of the colour scale.
     pub fn scale(&self, coloring: Coloring) -> [f64; 2] {
         let plot = match coloring {
             Coloring::Flown | Coloring::Altitude => Plot::Altitude,

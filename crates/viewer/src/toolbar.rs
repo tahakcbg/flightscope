@@ -80,7 +80,7 @@ fn show_activity(ui: &mut Ui, activity: &Activity, actions: &mut Vec<Action>) {
                 .desired_width(120.0)
                 .desired_height(4.0)
                 .corner_radius(0)
-                .fill(theme::ROUTE),
+                .fill(theme::TEXT),
         );
     }
     let label = RichText::new(&activity.label).color(theme::TEXT_SOFT);

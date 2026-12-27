@@ -51,14 +51,14 @@ impl Welcome {
         let top = preview.top() + (preview.height() - height) * 0.45;
         let preview = Rect::from_min_size(pos2(preview.left(), top), vec2(preview.width(), height));
         if preview.width() >= NARROWEST_PREVIEW && preview.height() >= 200.0 {
-            self.show_preview(ui, preview, actions);
+            self.show_preview(ui, preview, activity.is_none(), actions);
         }
         ui.scope_builder(UiBuilder::new().max_rect(text), |ui| {
             introduction(ui, activity, actions);
         });
     }
 
-    fn show_preview(&mut self, ui: &Ui, rect: Rect, actions: &mut Vec<Action>) {
+    fn show_preview(&mut self, ui: &Ui, rect: Rect, is_enabled: bool, actions: &mut Vec<Action>) {
         if self.demo.is_none() {
             let control = JobControl::default();
             let demo = Recording::load(Source::Demo, GapThreshold::default(), None, &control);
@@ -67,9 +67,15 @@ impl Welcome {
         let Some(demo) = &self.demo else {
             return;
         };
-        let response = ui.interact(rect, ui.scope_id().with("preview"), Sense::click());
-        response
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Preview of the demo flight"));
+        let sense = if is_enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, ui.scope_id().with("preview"), sense);
+        response.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, is_enabled, "Preview of the demo flight")
+        });
         if response.clicked() {
             actions.push(Action::OpenDemo);
         }
@@ -91,7 +97,9 @@ impl Welcome {
             theme::label(),
             theme::TEXT_FAINT,
         );
-        if response.hovered() || response.has_focus() {
+        if response.has_focus() {
+            theme::focus_ring(&painter, rect.shrink(3.0));
+        } else if is_enabled && response.hovered() {
             let stroke = Stroke::new(1.0, theme::GRID_MAJOR);
             painter.rect_stroke(rect, theme::RADIUS, stroke, StrokeKind::Inside);
         }
@@ -120,7 +128,7 @@ fn introduction(ui: &mut Ui, activity: Option<&Activity>, actions: &mut Vec<Acti
                     .desired_width(TEXT_WIDTH * 0.6)
                     .desired_height(4.0)
                     .corner_radius(0)
-                    .fill(theme::ROUTE),
+                    .fill(theme::TEXT),
             );
             ui.label(format!("{:.0}%", share * 100.0));
         });

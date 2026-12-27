@@ -136,8 +136,8 @@ fn show_group(ui: &mut Ui, (title, entries): &(&str, &[Entry]), command: &str) {
 }
 
 /// The actions of the keys that were pressed. While the list is open only the keys that close it
-/// count.
-pub fn shortcuts(ctx: &egui::Context, is_help_open: bool) -> Vec<Action> {
+/// count, and Escape first closes a menu or ends typing.
+pub fn shortcuts(ctx: &egui::Context, is_help_open: bool, was_typing: bool) -> Vec<Action> {
     if ctx.text_edit_focused() {
         return Vec::new();
     }
@@ -149,6 +149,7 @@ pub fn shortcuts(ctx: &egui::Context, is_help_open: bool) -> Vec<Action> {
             Vec::new()
         };
     }
+    let is_escape_taken = was_typing || egui::Popup::is_any_open(ctx);
     let widget_focused = ctx.memory(|memory| memory.focused().is_some());
     let orbit = |yaw: f32, pitch: f32| Action::MoveCamera(CameraMove::Orbit { yaw, pitch });
     let bindings = [
@@ -207,6 +208,7 @@ pub fn shortcuts(ctx: &egui::Context, is_help_open: bool) -> Vec<Action> {
     ctx.input_mut(|input| {
         let mut actions: Vec<Action> = bindings
             .into_iter()
+            .filter(|&(_, key, _)| key != Key::Escape || !is_escape_taken)
             .filter(|&(modifiers, key, _)| input.consume_key(modifiers, key))
             .map(|(_, _, action)| action)
             .collect();

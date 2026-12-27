@@ -7,6 +7,7 @@ const CLEARANCE: f32 = 3.0;
 pub struct Labels {
     area: Rect,
     taken: Vec<Rect>,
+    line: Vec<Pos2>,
 }
 
 impl Labels {
@@ -14,7 +15,13 @@ impl Labels {
         Self {
             area: area.shrink(CLEARANCE),
             taken: Vec::new(),
+            line: Vec::new(),
         }
+    }
+
+    /// Prefers places that hide none of these points of the drawn route.
+    pub fn spare(&mut self, line: Vec<Pos2>) {
+        self.line = line;
     }
 
     /// Keeps labels away from something that is drawn anyway.
@@ -56,9 +63,18 @@ impl Labels {
                 Rect::from_center_size(center, size)
             })
         });
-        let place = places.into_iter().find(|&place| self.is_free(place))?;
+        let place = places
+            .filter(|&place| self.is_free(place))
+            .min_by_key(|&place| self.hidden_by(place))?;
         self.taken.push(place);
         Some(place)
+    }
+
+    fn hidden_by(&self, rect: Rect) -> usize {
+        self.line
+            .iter()
+            .filter(|&&point| rect.contains(point))
+            .count()
     }
 
     fn is_free(&self, rect: Rect) -> bool {
@@ -111,6 +127,17 @@ mod tests {
             let label = Labels::new(area).beside(point, vec2(60.0, 16.0), prefers_right);
             assert_eq!(label.unwrap().center().x > point.x, prefers_right);
         }
+    }
+
+    #[test]
+    fn a_label_keeps_off_the_route_if_it_can() {
+        let area = Rect::from_min_max(Pos2::ZERO, pos2(400.0, 300.0));
+        let point = pos2(200.0, 150.0);
+        let mut labels = Labels::new(area);
+        let line: Vec<Pos2> = (0..200).map(|x| pos2(200.0 + x as f32, 142.0)).collect();
+        labels.spare(line.clone());
+        let label = labels.beside(point, vec2(60.0, 16.0), true).unwrap();
+        assert!(!line.into_iter().any(|point| label.contains(point)));
     }
 
     #[test]

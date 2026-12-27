@@ -253,11 +253,21 @@ pub struct Field<'a> {
     pub label: &'a str,
     pub value: &'a str,
     pub unit: &'a str,
+    pub color: Color32,
 }
 
 impl<'a> Field<'a> {
     pub fn new(label: &'a str, value: &'a str, unit: &'a str) -> Self {
-        Self { label, value, unit }
+        Self {
+            label,
+            value,
+            unit,
+            color: theme::TEXT,
+        }
+    }
+
+    pub fn colored(self, color: Color32) -> Self {
+        Self { color, ..self }
     }
 
     pub fn show(self, ui: &mut Ui) {
@@ -293,7 +303,7 @@ impl<'a> Field<'a> {
             Align2::RIGHT_CENTER,
             self.value,
             theme::body(),
-            theme::TEXT,
+            self.color,
         );
         painter.text(
             pos2(unit_left + 6.0, rect.center().y),

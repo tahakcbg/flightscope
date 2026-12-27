@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use flightscope::camera::Side;
 use flightscope::recording::{CameraMove, Preset, Session, Source};
 use flightscope::scene::Coloring;
@@ -605,6 +605,77 @@ fn rapid_threshold_changes_settle_on_the_last_one() {
 }
 
 #[test]
+fn a_threshold_belongs_to_the_recording_it_was_set_for() {
+    let mut app = sample_app();
+    let wide = GapThreshold::from_millis(5_000).unwrap();
+    perform(&mut app, Action::SetThreshold(wide));
+    settle(&mut app);
+    assert_eq!(session(&app).flight().gap_count(), 0);
+    let ctx = app.ctx.clone();
+    app.state_mut()
+        .open(&ctx, Source::File("missing.csv".into()));
+    settle(&mut app);
+    assert_eq!(session(&app).flight().threshold(), wide);
+    app.state_mut().open(&ctx, Source::Demo);
+    settle(&mut app);
+    assert_eq!(session(&app).flight().threshold(), GapThreshold::default());
+    assert!(session(&app).flight().gap_count() > 0);
+}
+
+#[test]
+fn escape_closes_a_menu_or_ends_typing_before_it_clears_the_interval() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Select(10_000, 20_000));
+    let selected = |app: &App| session(app).selection;
+
+    click(&mut app, "Samples");
+    assert!(egui::Popup::is_any_open(&app.ctx));
+    press(&mut app, Modifiers::NONE, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&app.ctx));
+    assert_eq!(selected(&app), Some((10_000, 20_000)));
+
+    click(&mut app, "Time 00:00.000");
+    app.get_by_label("Go to time");
+    press(&mut app, Modifiers::NONE, Key::Escape);
+    assert!(app.query_by_label("Go to time").is_none());
+    assert_eq!(selected(&app), Some((10_000, 20_000)));
+
+    press(&mut app, Modifiers::NONE, Key::Escape);
+    assert_eq!(selected(&app), None);
+}
+
+#[test]
+fn tab_visits_controls_in_reading_order() {
+    let mut app = sample_app();
+    for row in [
+        ["Flown", "Altitude", "Speed", "Top down", "Reset view"].as_slice(),
+        &["Look from the east", "Look from the north"],
+        &["Set start", "Set end"],
+    ] {
+        app.get_by_label(row[0]).focus();
+        app.run_steps(2);
+        for name in &row[1..] {
+            press(&mut app, Modifiers::NONE, Key::Tab);
+            assert!(app.get_by_label(name).is_focused(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn estimated_numbers_say_so_and_derived_ones_say_where_they_come_from() {
+    let mut app = sample_app();
+    let times = session(&app).recording.log().times();
+    let between = (times[0] + times[1]) / 2;
+    app.get_by_label("From the neighbouring samples");
+    assert!(app.query_by_label_contains("East ~").is_none());
+    perform(&mut app, Action::Seek(between));
+    app.get_by_label("Reading: Estimated");
+    for name in ["Altitude ~", "Horizontal speed ~", "East ~", "North ~"] {
+        app.get_by_label_contains(name);
+    }
+}
+
+#[test]
 fn a_vertical_climb_has_a_rate_but_no_track() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("climb.csv");
@@ -621,6 +692,22 @@ fn a_vertical_climb_has_a_rate_but_no_track() {
     perform(&mut app, Action::Seek(1_000));
     app.get_by_label("Climb 3.00 m/s");
     app.get_by_label("Track over ground — °");
+}
+
+#[test]
+fn a_cancelled_import_is_not_called_done() {
+    let folder = tempfile::tempdir().unwrap();
+    let rows = (0..400_000).map(|i| (i * 100, 1.0));
+    let slow = write_log(folder.path(), "slow.csv", rows);
+    let mut app = empty_app();
+    let ctx = app.ctx.clone();
+    app.state_mut().open(&ctx, Source::File(slow));
+    app.step();
+    let preview = app.get_by_label("Preview of the demo flight");
+    assert!(preview.accesskit_node().is_disabled());
+    perform(&mut app, Action::Cancel);
+    app.get_by_label("Import cancelled");
+    assert!(app.query_by_label("Done").is_none());
 }
 
 #[test]
