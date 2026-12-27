@@ -1,118 +1,249 @@
 use std::error::Error;
+use std::hint::black_box;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use clap::Parser;
 use eframe::egui_wgpu::{RenderState, RendererOptions};
 use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
+use flightscope::buffers::{Gpu, RouteBuffers};
+use flightscope::camera::Camera;
 use flightscope::recording::Recording;
-use flightscope::route::Route;
-use flightscope::scene::{SceneRenderer, SceneView};
+use flightscope::route::{Layer, Route};
+use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
+use flightscope_core::log::HEADER;
 use flightscope_core::{GapThreshold, JobControl};
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
-const FRAMES: usize = 300;
-const LOADS: usize = 10;
+const FRAMES: usize = 200;
 const WARMUP: usize = 30;
+const PICKS: usize = 500;
 const SIZE: [u32; 2] = [1616, 640];
+const REACH: f32 = 12.0;
+
+#[derive(Parser)]
+#[command(about = "Measure the 3D view off screen, one JSON object per line")]
+struct Cli {
+    file: PathBuf,
+    #[arg(long, default_value_t = 10)]
+    repeats: usize,
+}
+
+struct Report {
+    data: String,
+}
+
+impl Report {
+    fn times(&self, op: &str, mut micros: Vec<f64>) {
+        micros.sort_by(f64::total_cmp);
+        let at = |share: f64| micros[((micros.len() - 1) as f64 * share).round() as usize];
+        println!(
+            r#"{{"data":"{}","op":"{op}","n":{},"min_us":{:.4},"p50_us":{:.4},"p95_us":{:.4},"p99_us":{:.4},"max_us":{:.4}}}"#,
+            self.data,
+            micros.len(),
+            at(0.0),
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(1.0)
+        );
+    }
+}
+
+fn repeat<T>(count: usize, mut work: impl FnMut(usize) -> T) -> Vec<f64> {
+    (0..count)
+        .map(|round| {
+            let started = Instant::now();
+            let made = black_box(work(round));
+            let elapsed = started.elapsed();
+            drop(made);
+            elapsed.as_secs_f64() * 1e6
+        })
+        .collect()
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let path: PathBuf = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: scene_cost <file.csv>")?
-        .into();
-    let mut loads = Vec::with_capacity(LOADS);
-    let mut newest = None;
-    for _ in 0..LOADS {
-        drop(newest.take());
-        let started = Instant::now();
-        newest = Some(Recording::load(
-            Some(&path),
-            GapThreshold::default(),
-            &JobControl::default(),
-        )?);
-        loads.push(started.elapsed());
-    }
-    let recording = newest.ok_or("no import ran")?;
-    report("load recording", loads);
-    let route = &recording.route;
-    let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
-    let info = state.adapter.get_info();
-    println!("adapter         {} ({:?})", info.name, info.backend);
-    println!("target          {} x {} px, 4 samples", SIZE[0], SIZE[1]);
-    println!("route points    {}", route.points().len());
-
-    let (device, queue) = (&state.device, &state.queue);
-    let mut renderer = SceneRenderer::new(device);
-    let started = Instant::now();
-    renderer.upload(device, queue, route)?;
-    queue.submit([]);
-    device.poll(wgpu::PollType::wait_indefinitely())?;
-    println!("route upload    {:?}", started.elapsed());
-    renderer.prepare_targets(device, SIZE);
-
-    for (name, zoom) in [("overview", 1.0), ("zoomed 40x", 40.0)] {
-        measure(name, zoom, &state, &renderer, route)?;
-    }
-    Ok(())
-}
-
-fn measure(
-    name: &str,
-    zoom: f32,
-    state: &RenderState,
-    renderer: &SceneRenderer,
-    route: &Route,
-) -> Result<(), Box<dyn Error>> {
-    let (device, queue) = (&state.device, &state.queue);
-    let viewport = Vec2::new(SIZE[0] as f32, SIZE[1] as f32);
-    let mut camera = route.overview(viewport);
-    camera.zoom(zoom);
-    let drawn = match route.coarsest_faithful(&camera, viewport) {
-        Some(level) => route.details()[level].points.len(),
-        None => route.points().len(),
+    let cli = Cli::parse();
+    let report = Report {
+        data: cli
+            .file
+            .file_stem()
+            .ok_or("not a file")?
+            .to_string_lossy()
+            .into_owned(),
     };
-    println!("{name}: {drawn} points drawn");
-    let mut frames = Vec::with_capacity(FRAMES);
-    let mut picks = Vec::with_capacity(FRAMES);
-    for frame in 0..WARMUP + FRAMES {
-        camera.orbit(0.01, 0.0);
-        let view = SceneView {
-            camera,
-            size: SIZE,
-            pixels_per_point: 1.0,
-            played: (frame * route.points().len() / FRAMES) as u32,
-            grid_step: 20.0,
-        };
-        let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.encode(queue, &mut encoder, route, &view);
-        let started = Instant::now();
-        queue.submit([encoder.finish()]);
-        device.poll(wgpu::PollType::wait_indefinitely())?;
-        let drawn = started.elapsed();
+    let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
+    let gpu = Gpu::from(&state);
+    let info = state.adapter.get_info();
+    println!(
+        r#"{{"data":"{}","op":"setup","adapter":"{}","backend":"{:?}","target":{SIZE:?},"samples_per_pixel":4}}"#,
+        report.data, info.name, info.backend
+    );
 
-        let pointer = viewport * Vec2::new((frame as f32 * 0.137).fract(), 0.4);
-        let started = Instant::now();
-        std::hint::black_box(route.pick(&camera, viewport, pointer, 12.0));
-        let picked = started.elapsed();
-        if frame >= WARMUP {
-            frames.push(drawn);
-            picks.push(picked);
-        }
+    let control = JobControl::default();
+    let threshold = GapThreshold::default();
+    let load = |gpu| Recording::load(Some(&cli.file), threshold, gpu, &control);
+    let recording = load(Some(&gpu))?;
+    report.times("load_without_gpu", repeat(cli.repeats, |_| load(None)));
+    let wait = || gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    report.times("load", repeat(cli.repeats, |_| (load(Some(&gpu)), wait())));
+    let route = &recording.route;
+    let flight = &recording.flight;
+    report.times(
+        "route",
+        repeat(cli.repeats, |_| Route::new(flight, &control)),
+    );
+    let changed = GapThreshold::from_millis(700).ok_or("a zero threshold")?;
+    report.times(
+        "threshold_change",
+        repeat(cli.repeats, |_| {
+            (
+                recording.with_threshold(changed, Some(&gpu), &control),
+                wait(),
+            )
+        }),
+    );
+    let (_, geometry) = Route::new(flight, &control)?;
+    report.times(
+        "gpu_upload",
+        repeat(cli.repeats, |_| {
+            let buffers = RouteBuffers::upload(&gpu, flight, route, &geometry, &control);
+            (buffers, wait())
+        }),
+    );
+
+    let viewport = Vec2::new(SIZE[0] as f32, SIZE[1] as f32);
+    report.times(
+        "frame_camera",
+        repeat(1000, |_| route.overview(black_box(viewport))),
+    );
+    let mut camera = route.overview(viewport);
+    for (name, zoom) in [("overview", 1.0), ("zoom40", 40.0)] {
+        let mut camera = route.overview(viewport);
+        camera.zoom(zoom);
+        let picks = repeat(PICKS, |round| {
+            camera.orbit(0.01, 0.0);
+            let across = (round as f32 * 0.137).fract();
+            let lens = camera.lens(viewport);
+            route.pick(&lens, viewport * Vec2::new(across, 0.4), REACH, PIXEL_ERROR)
+        });
+        report.times(&format!("pick_{name}"), picks);
     }
-    report("submit to done", frames);
-    report("pick", picks);
+    let selections = repeat(PICKS, |_| {
+        camera.orbit(0.01, 0.0);
+        route.visible(Layer::Line, &camera.lens(viewport), 8.0, PIXEL_ERROR)
+    });
+    report.times("lod_select", selections);
+
+    let Some(Ok(buffers)) = &recording.buffers else {
+        return Err("the route could not be uploaded".into());
+    };
+    let levels = |levels: &[flightscope::buffers::Vertices]| {
+        levels.iter().map(|level| level.len()).collect::<Vec<_>>()
+    };
+    println!(
+        r#"{{"data":"{}","op":"sizes","samples":{},"gaps":{},"route_gpu_bytes":{},"line_levels":{:?},"mark_levels":{:?}}}"#,
+        report.data,
+        route.len(),
+        flight.gap_count(),
+        buffers.size(),
+        levels(&buffers.lines),
+        levels(&buffers.marks)
+    );
+
+    let overview = route.overview(viewport);
+    let mut near = overview;
+    near.zoom(40.0);
+    let bench = Bench {
+        report: &report,
+        state: &state,
+        recording: &recording,
+        buffers,
+    };
+    let orbit = |camera: &mut Camera, _: usize| camera.orbit(0.01, 0.0);
+    let pan = |camera: &mut Camera, frame: usize| {
+        let step = if frame % 100 < 50 { 6.0 } else { -6.0 };
+        camera.pan(Vec2::new(step, step), viewport);
+    };
+    let zoom = |camera: &mut Camera, frame: usize| {
+        camera.zoom(if frame % 100 < 50 { 1.08 } else { 1.0 / 1.08 });
+    };
+    bench.frames("gpu_overview", overview, PIXEL_ERROR, orbit)?;
+    bench.frames("gpu_zoom40", near, PIXEL_ERROR, orbit)?;
+    bench.frames("gpu_pan40", near, PIXEL_ERROR, pan)?;
+    bench.frames("gpu_zooming", overview, PIXEL_ERROR, zoom)?;
+    bench.frames("gpu_every_sample", overview, 0.0, orbit)?;
+    let header = tempfile::NamedTempFile::new()?;
+    std::fs::write(&header, HEADER.join(","))?;
+    let empty = Recording::load(Some(header.path()), threshold, Some(&gpu), &control)?;
+    let Some(Ok(buffers)) = &empty.buffers else {
+        return Err("the empty route could not be uploaded".into());
+    };
+    let floor = Bench {
+        recording: &empty,
+        buffers,
+        ..bench
+    };
+    floor.frames("gpu_floor", empty.route.overview(viewport), 0.0, orbit)?;
     Ok(())
 }
 
-fn report(name: &str, mut times: Vec<Duration>) {
-    times.sort_unstable();
-    let at = |share: f64| times[((times.len() - 1) as f64 * share).round() as usize];
-    println!(
-        "{name:<15} n={} p50 {:?}  p95 {:?}  max {:?}",
-        times.len(),
-        at(0.5),
-        at(0.95),
-        at(1.0)
-    );
+#[derive(Clone, Copy)]
+struct Bench<'a> {
+    report: &'a Report,
+    state: &'a RenderState,
+    recording: &'a Recording,
+    buffers: &'a RouteBuffers,
+}
+
+impl Bench<'_> {
+    /// Times from submitting a frame until the GPU has finished it, and encoding separately.
+    fn frames(
+        &self,
+        name: &str,
+        mut camera: Camera,
+        pixel_error: f32,
+        change: impl Fn(&mut Camera, usize),
+    ) -> Result<(), Box<dyn Error>> {
+        let route = &self.recording.route;
+        let last = route.len().saturating_sub(1);
+        let mut renderer = SceneRenderer::new(&self.state.device);
+        renderer.prepare_targets(&self.state.device, SIZE);
+        let (mut encoded, mut finished) = (Vec::new(), Vec::new());
+        for frame in 0..WARMUP + FRAMES {
+            change(&mut camera, frame);
+            let measured = frame.saturating_sub(WARMUP);
+            let played = last * measured / (FRAMES - 1);
+            let view = SceneView {
+                camera,
+                size: SIZE,
+                pixels_per_point: 1.0,
+                played: played as u32,
+                playhead: if route.is_empty() {
+                    Vec3::ZERO
+                } else {
+                    route.position(played)
+                },
+                grid_step: 20.0,
+                pixel_error,
+            };
+            let (device, queue) = (&self.state.device, &self.state.queue);
+            let started = Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode(queue, &mut encoder, route, self.buffers, &view);
+            let commands = encoder.finish();
+            let encode = started.elapsed();
+            let started = Instant::now();
+            queue.submit([commands]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            if frame >= WARMUP {
+                encoded.push(encode.as_secs_f64() * 1e6);
+                finished.push(started.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        self.report.times(&format!("{name}_encode"), encoded);
+        self.report.times(name, finished);
+        Ok(())
+    }
 }

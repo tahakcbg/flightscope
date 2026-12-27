@@ -10,6 +10,7 @@ use crate::camera::Projection;
 use crate::charts::hover_text;
 use crate::format;
 use crate::recording::{CameraMove, Preset, Session};
+use crate::scene::PIXEL_ERROR;
 use crate::theme;
 use crate::widgets::Status;
 
@@ -59,12 +60,9 @@ pub fn interact(
     }
     let pointer = response.hover_pos()?;
     let pixel = pointer - rect.min;
-    let picked = session.recording.route.pick(
-        &session.camera,
-        session.viewport(),
-        Vec2::new(pixel.x, pixel.y),
-        PICK_REACH,
-    )?;
+    let lens = session.camera.lens(session.viewport());
+    let route = &session.recording.route;
+    let picked = route.pick(&lens, Vec2::new(pixel.x, pixel.y), PICK_REACH, PIXEL_ERROR)?;
     let time_ms = session.recording.log().times()[picked];
     session.hover_ms = Some(time_ms);
     if response.clicked() {
@@ -266,8 +264,7 @@ impl Overlay<'_> {
     }
 
     fn sample_position(&self, index: usize) -> Option<Pos2> {
-        let &[x, y, z, _] = self.session.recording.route.points().get(index)?;
-        self.at(Vec3::new(x, y, z))
+        self.at(self.session.recording.route.position(index))
     }
 
     fn endpoints(&self) {

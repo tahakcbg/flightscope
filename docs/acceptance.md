@@ -23,7 +23,8 @@ Tests are named by file and function. `core`, `cli` and `viewer` are the folders
 | --- | --- |
 | Plots keep order, extrema and gaps at every width | `core/tests/reduce.rs` reduction_keeps_gaps_order_extrema_and_bounds, a_one_sample_spike_survives_every_width, a_gap_narrower_than_a_pixel_still_breaks_the_line |
 | The 3D route covers every sample and leaves the gap empty | `viewer/tests/gpu.rs` the_route_is_drawn_everywhere_except_across_the_gap (GPU) |
-| Reduced levels stay within their stated error and never cross a gap | `viewer/src/detail.rs` random_walks_stay_within_their_error; `viewer/tests/gpu.rs` a_reduced_route_still_covers_every_sample_and_no_gap (GPU) |
+| Reduced levels stay within their stated error and never cross a gap | `viewer/src/detail.rs` random_walks_stay_within_their_error; `viewer/src/route.rs` simplified_routes_stay_within_half_a_pixel; `viewer/tests/gpu.rs` simplified_routes_look_like_the_full_ones, thinned_marks_look_like_all_of_them (GPU) |
+| The flown part ends at the aircraft, not at a sample | `viewer/tests/gpu.rs` the_flown_part_ends_at_the_aircraft_between_two_samples (GPU) |
 | Isolated and stationary samples are visible | `viewer/tests/gpu.rs` isolated_and_stationary_samples_stay_visible (GPU) |
 | The aircraft is hidden inside a gap | `viewer/tests/ui.rs` the_aircraft_disappears_from_the_view_inside_a_gap (GPU) |
 | Negative, distant and level altitudes draw correctly | `viewer/src/route.rs` the_floor_sits_below_negative_and_distant_altitudes; `viewer/tests/ui.rs` every_recording_draws_from_every_side (GPU) |
@@ -56,7 +57,7 @@ These run against the real interface through its accessibility tree, in `viewer/
 | A bad file keeps the open recording | `viewer/tests/ui.rs` a_bad_file_leaves_the_open_recording_in_place |
 | Cancelling an import, and replacing one with a newer one | `viewer/tests/ui.rs` escape_cancels_an_import, a_superseded_import_never_appears; `core/tests/import.rs` a_cancelled_import_stops_reading |
 | Dropped jobs stop, crashed workers are reported | `viewer/src/jobs.rs` dropping_a_job_cancels_its_worker, a_panicking_worker_is_reported |
-| Replaced recordings and GPU buffers are released | `viewer/tests/ui.rs` replacing_a_recording_releases_the_previous_one; `viewer/tests/gpu.rs` repeated_uploads_do_not_accumulate_buffers (GPU) |
+| Replaced recordings and GPU buffers are released | `viewer/tests/ui.rs` replacing_a_recording_releases_the_previous_one; `viewer/tests/gpu.rs` replaced_recordings_and_sizes_leave_nothing_behind, `viewer/tests/memory.rs` replacing_recordings_does_not_accumulate_memory (GPU) |
 | An idle window requests no frames | `viewer/tests/ui.rs` an_idle_window_requests_no_frames |
 | Exports open again with identical values | `core/tests/export.rs` export_then_import_is_lossless; `viewer/tests/ui.rs` the_exported_interval_matches_the_selection |
 | A failed or cancelled export leaves existing files alone, and the source cannot be overwritten | `core/tests/export.rs` a_cancelled_export_leaves_the_previous_file_untouched, the_source_log_cannot_be_overwritten |

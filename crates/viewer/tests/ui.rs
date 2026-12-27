@@ -380,10 +380,10 @@ fn clicking_the_route_seeks_to_a_recorded_sample() {
     let mut app = sample_app();
     let view = area(&app, "3D trajectory");
     let index = 120;
-    let [x, y, z, _] = session(&app).recording.route.points()[index];
+    let point = session(&app).recording.route.position(index);
     let projected = session(&app)
         .camera
-        .project(glam::Vec3::new(x, y, z), session(&app).viewport())
+        .project(point, session(&app).viewport())
         .unwrap();
     let target = view.min + vec2(projected.position.x, projected.position.y);
     app.hover_at(target);
@@ -838,10 +838,10 @@ fn plots_scale_to_the_visible_part_of_the_line() {
 fn hovering_the_route_shows_its_reading() {
     let mut app = rendering_app();
     let view = area(&app, "3D trajectory");
-    let [x, y, z, _] = session(&app).recording.route.points()[120];
+    let point = session(&app).recording.route.position(120);
     let projected = session(&app)
         .camera
-        .project(glam::Vec3::new(x, y, z), session(&app).viewport())
+        .project(point, session(&app).viewport())
         .unwrap();
     let before = count_in_view(&mut app, is_white);
     app.hover_at(view.min + vec2(projected.position.x, projected.position.y));

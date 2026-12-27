@@ -44,13 +44,17 @@ Each plot asks for one polyline at its pixel width. For every pixel column the r
 
 ## 3D view
 
-The route is one buffer of 16-byte points: position relative to the centre of the recording, and a flag that says whether the next sample is connected. The vertex shader reads the buffer at two offsets and expands each connected pair to a line of constant pixel width. Unconnected pairs are discarded there, so a gap is a property of the data and not of a draw call. Positions are subtracted in 64 bits before conversion, which keeps centimetre detail far from the origin.
+The route is cut into pieces of 32 samples, sorted along a Morton curve so that pieces near each other in space are near each other in memory. A tree of spheres over the pieces serves both drawing and picking: whatever the view does not touch is skipped.
 
-Up to three reduced levels are built at import by removing points that lie within a tolerance of the line between their neighbours. They never cross a gap, and each records its largest distance from the full route. The renderer picks the coarsest level whose error is at most half a pixel at the nearest visible point. Close views use every sample. [Measurements](performance.md#level-of-detail) show why this was added.
+A line vertex takes 16 bytes: the position relative to the centre of the recording, the sample number and whether the line continues to the next vertex. The vertex shader reads two neighbours and expands them to a line of constant pixel width. Pairs that do not continue are dropped there, so a gap is a property of the data and not of a draw call. Positions are subtracted in 64 bits before conversion, which keeps centimetre detail far from the origin. The flown part ends at the aircraft, also between two samples.
 
-The scene is drawn to its own multisampled target with a depth buffer, then shown as an egui image. It is redrawn only when the camera, size or cursor sample changes.
+Simplified levels are built with the recording. Each has a fixed error between 1/131072 and 1/512 of the size of the scene, and is kept only if it saves enough. A level drops samples that lie within its error of the line between their neighbours, but never across a gap. Coarse levels also leave out pieces that lie within twice the error of earlier ones, so a hundred laps over the same ground are drawn once, and thin out marks that fall on each other. The renderer picks a level for every visible part of the tree so that nothing moves by more than half a pixel, or a pixel for crowded marks. Hidden pieces and marks may be twice as far from what covers them. Close views use every sample. [Measurements](performance.md#level-of-detail) show what this saves.
 
-Picking runs on the CPU over blocks of 128 samples and skips blocks that the pointer ray misses. It uses the full route, so a click always lands on a recorded sample.
+The worker thread writes vertices straight from the log into GPU buffers of about 16 MiB at most, so opening a recording does not block the window and no copy of the route stays in main memory. Changing the gap threshold keeps the tree and the extrema, and builds the gap index, levels, marks and buffers again.
+
+The scene is drawn to its own multisampled target with a depth buffer, then shown as an egui image. It is redrawn only when the camera or size changes, or when the aircraft moves by a quarter of a pixel.
+
+Picking runs on the CPU and always returns a recorded sample. Where laps coincide it finds the one that is drawn. The camera is framed from an outline of the route that is kept from the import, so resizing does not visit the samples.
 
 Loss of the window surface is handled by egui-wgpu, which reconfigures or recreates it. Loss of the GPU device itself is not recovered and needs a restart.
 

@@ -3,6 +3,8 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use glam::camera::rh::proj::directx;
 use glam::{Mat4, Vec2, Vec3};
 
+use crate::tree::Sphere;
+
 const HALF_FOV: f32 = 0.31;
 const DEFAULT_YAW: f32 = -1.05;
 const DEFAULT_PITCH: f32 = 0.52;
@@ -25,6 +27,101 @@ pub struct Camera {
     scene_radius: f32,
 }
 
+/// What decides how far away a preset has to stand: the outer corners of a scene as seen along
+/// the axes of the view, towards the viewer. It is much smaller than the scene.
+#[derive(Debug)]
+pub struct Silhouette {
+    sides: [Vec<Vec2>; 2],
+}
+
+/// Finds a silhouette in parts that can be worked out separately.
+#[derive(Clone, Debug)]
+pub struct SilhouetteBuilder {
+    basis: [Vec3; 3],
+    reach: f32,
+    sides: [Vec<Vec2>; 2],
+}
+
+impl SilhouetteBuilder {
+    const COLUMNS: usize = 8192;
+    const EMPTY: Vec2 = Vec2::NEG_INFINITY;
+
+    /// `reach` is a distance from the origin that no point exceeds.
+    pub fn new(projection: Projection, reach: f32) -> Self {
+        let camera = Camera::preset(projection, reach);
+        Self {
+            basis: camera.basis(),
+            reach: reach.max(f32::MIN_POSITIVE),
+            sides: [0; 2].map(|_| vec![Self::EMPTY; Self::COLUMNS + 2]),
+        }
+    }
+
+    pub fn add(&mut self, point: Vec3) {
+        let [right, up, back] = self.basis;
+        let toward = point.dot(back);
+        for (columns, axis) in self.sides.iter_mut().zip([right, up]) {
+            keep_outermost(columns, Vec2::new(point.dot(axis), toward), self.reach);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for (columns, others) in self.sides.iter_mut().zip(&other.sides) {
+            for &corner in others.iter().filter(|&&corner| corner != Self::EMPTY) {
+                keep_outermost(columns, corner, self.reach);
+            }
+        }
+    }
+
+    pub fn finish(self) -> Silhouette {
+        Silhouette {
+            sides: self.sides.map(|mut corners| {
+                corners.retain(|&corner| corner != Self::EMPTY);
+                corners.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+                upper_hull(&corners)
+            }),
+        }
+    }
+}
+
+/// Keeps the point nearest to the viewer in each column, and the first and last of them all.
+fn keep_outermost(columns: &mut [Vec2], corner: Vec2, reach: f32) {
+    let last = columns.len() - 1;
+    let share = (corner.x / reach * 0.5 + 0.5).clamp(0.0, 1.0);
+    let column = 1 + (share * (last - 2) as f32) as usize;
+    if corner.y > columns[column].y {
+        columns[column] = corner;
+    }
+    if columns[0].x == f32::NEG_INFINITY || corner.x < columns[0].x {
+        columns[0] = corner;
+    }
+    if corner.x > columns[last].x {
+        columns[last] = corner;
+    }
+}
+
+fn upper_hull(sorted: &[Vec2]) -> Vec<Vec2> {
+    let mut hull: Vec<Vec2> = Vec::new();
+    for &corner in sorted {
+        while let [.., before, last] = hull[..]
+            && (last - before)
+                .as_dvec2()
+                .perp_dot((corner - before).as_dvec2())
+                >= 0.0
+        {
+            hull.pop();
+        }
+        hull.push(corner);
+    }
+    hull
+}
+
+fn support(corners: &[Vec2], direction: Vec2) -> f32 {
+    corners
+        .iter()
+        .map(|corner| corner.dot(direction))
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Projected {
     pub position: Vec2,
@@ -32,45 +129,48 @@ pub struct Projected {
 }
 
 impl Camera {
-    pub fn fitted(points: impl Iterator<Item = Vec3>, scene_radius: f32, viewport: Vec2) -> Self {
-        let camera = Self {
+    fn preset(projection: Projection, scene_radius: f32) -> Self {
+        let (yaw, pitch) = match projection {
+            Projection::Perspective => (DEFAULT_YAW, DEFAULT_PITCH),
+            Projection::Orthographic => (-FRAC_PI_2, FRAC_PI_2),
+        };
+        Self {
             target: Vec3::ZERO,
             distance: scene_radius,
-            yaw: DEFAULT_YAW,
-            pitch: DEFAULT_PITCH,
-            projection: Projection::Perspective,
+            yaw,
+            pitch,
+            projection,
             scene_radius: scene_radius.max(1.0),
-        };
-        camera.framing(points, viewport)
+        }
     }
 
-    pub fn top_down(points: impl Iterator<Item = Vec3>, scene_radius: f32, viewport: Vec2) -> Self {
-        let camera = Self {
-            target: Vec3::ZERO,
-            distance: scene_radius,
-            yaw: -FRAC_PI_2,
-            pitch: FRAC_PI_2,
-            projection: Projection::Orthographic,
-            scene_radius: scene_radius.max(1.0),
-        };
-        camera.framing(points, viewport)
+    /// Fits a scene that is centred on the origin into a viewport, seen from a slant.
+    pub fn fitted(silhouette: &Silhouette, scene_radius: f32, viewport: Vec2) -> Self {
+        Self::preset(Projection::Perspective, scene_radius).framing(silhouette, viewport)
     }
 
-    fn framing(mut self, points: impl Iterator<Item = Vec3>, viewport: Vec2) -> Self {
-        let [right, up, back] = self.basis();
+    /// The same, seen from straight above.
+    pub fn top_down(silhouette: &Silhouette, scene_radius: f32, viewport: Vec2) -> Self {
+        Self::preset(Projection::Orthographic, scene_radius).framing(silhouette, viewport)
+    }
+
+    fn framing(mut self, silhouette: &Silhouette, viewport: Vec2) -> Self {
+        let [right, up, _] = self.basis();
         let usable = (viewport - 2.0 * FIT_PADDING).max(viewport * 0.7);
         let tangent = usable * HALF_FOV.tan() / viewport.y.max(1.0);
-        let mut high = Vec2::NEG_INFINITY;
-        let mut low = Vec2::NEG_INFINITY;
-        for point in points {
-            let offset = Vec2::new(point.dot(right), point.dot(up)) / tangent;
-            let toward = match self.projection {
-                Projection::Perspective => point.dot(back),
-                Projection::Orthographic => 0.0,
-            };
-            high = high.max(offset + toward);
-            low = low.max(toward - offset);
-        }
+        let toward = match self.projection {
+            Projection::Perspective => 1.0,
+            Projection::Orthographic => 0.0,
+        };
+        let [across, along] = &silhouette.sides;
+        let slope = tangent.recip();
+        let reach = |sign: f32| {
+            Vec2::new(
+                support(across, Vec2::new(slope.x * sign, toward)),
+                support(along, Vec2::new(slope.y * sign, toward)),
+            )
+        };
+        let (high, low) = (reach(1.0), reach(-1.0));
         if high.is_finite() && low.is_finite() {
             let center = (high - low) * 0.5 * tangent;
             self.target = right * center.x + up * center.y;
@@ -132,11 +232,23 @@ impl Camera {
     }
 
     pub fn world_per_pixel(&self, depth: f32, viewport: Vec2) -> f32 {
-        let depth = match self.projection {
-            Projection::Perspective => depth,
-            Projection::Orthographic => self.distance,
-        };
-        2.0 * HALF_FOV.tan() * depth / viewport.y.max(1.0)
+        self.lens(viewport).world_per_pixel(depth)
+    }
+
+    pub fn lens(&self, viewport: Vec2) -> Lens {
+        let [right, up, back] = self.basis();
+        Lens {
+            right,
+            up,
+            back,
+            target: self.target,
+            eye: self.target + back * self.distance,
+            viewport,
+            projection: self.projection,
+            distance: self.distance,
+            near: self.near(),
+            slope: 2.0 * HALF_FOV.tan() / viewport.y.max(1.0),
+        }
     }
 
     fn near(&self) -> f32 {
@@ -190,33 +302,104 @@ impl Camera {
         ])
     }
 
+    pub fn project(&self, point: Vec3, viewport: Vec2) -> Option<Projected> {
+        self.lens(viewport).project(point)
+    }
+}
+
+/// A camera and a viewport size with everything that follows from them worked out once.
+#[derive(Clone, Copy, Debug)]
+pub struct Lens {
+    right: Vec3,
+    up: Vec3,
+    back: Vec3,
+    target: Vec3,
+    eye: Vec3,
+    viewport: Vec2,
+    projection: Projection,
+    distance: f32,
+    near: f32,
+    slope: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Hidden,
+    Partial,
+    Whole,
+}
+
+impl Lens {
     pub fn depth_of(&self, point: Vec3) -> f32 {
-        (self.eye() - point).dot(self.basis()[2])
+        (self.eye - point).dot(self.back)
     }
 
-    pub fn project(&self, point: Vec3, viewport: Vec2) -> Option<Projected> {
-        let [right, up, _] = self.basis();
+    pub fn is_behind(&self, depth: f32) -> bool {
+        self.projection == Projection::Perspective && depth < self.near
+    }
+
+    pub fn world_per_pixel(&self, depth: f32) -> f32 {
+        let depth = match self.projection {
+            Projection::Perspective => depth,
+            Projection::Orthographic => self.distance,
+        };
+        self.slope * depth
+    }
+
+    /// The largest displacement in the scene that moves nothing on screen by more than a number
+    /// of pixels. Perspective stretches displacements along the view towards the corners.
+    pub fn hidden_error(&self, depth: f32, pixels: f32) -> f32 {
+        let stretch = match self.projection {
+            Projection::Perspective => {
+                let corner = self.viewport * 0.5 * self.slope;
+                (1.0 + corner.length_squared()).sqrt()
+            }
+            Projection::Orthographic => 1.0,
+        };
+        self.world_per_pixel(depth.max(self.near)) * pixels / stretch
+    }
+
+    pub fn project(&self, point: Vec3) -> Option<Projected> {
         let depth = self.depth_of(point);
-        if self.projection == Projection::Perspective && depth < self.near() {
+        if self.is_behind(depth) {
             return None;
         }
         let offset = point - self.target;
-        let scale = self.world_per_pixel(depth, viewport);
-        let position = viewport * 0.5 + Vec2::new(offset.dot(right), -offset.dot(up)) / scale;
+        let scale = self.world_per_pixel(depth);
+        let position =
+            self.viewport * 0.5 + Vec2::new(offset.dot(self.right), -offset.dot(self.up)) / scale;
         Some(Projected { position, depth })
     }
 
-    pub fn ray(&self, pixel: Vec2, viewport: Vec2) -> (Vec3, Vec3) {
-        let [right, up, back] = self.basis();
-        let scale = self.world_per_pixel(self.distance, viewport);
-        let centered = (pixel - viewport * 0.5) * scale;
-        let through = self.target + right * centered.x - up * centered.y;
+    pub fn ray(&self, pixel: Vec2) -> (Vec3, Vec3) {
+        let centered = (pixel - self.viewport * 0.5) * self.world_per_pixel(self.distance);
+        let through = self.target + self.right * centered.x - self.up * centered.y;
         match self.projection {
+            Projection::Perspective => (self.eye, (through - self.eye).normalize_or(-self.back)),
+            Projection::Orthographic => (through + self.back * self.distance, -self.back),
+        }
+    }
+
+    /// Whether a sphere can touch the viewport grown by a margin in pixels.
+    pub fn visibility(&self, sphere: &Sphere, margin: f32) -> Visibility {
+        let offset = sphere.center - self.target;
+        let across = Vec2::new(offset.dot(self.right), offset.dot(self.up)).abs();
+        let edge = (self.viewport * 0.5 + margin) * self.slope;
+        let radius = sphere.radius + (self.eye.length() + sphere.center.length()) * 1e-6;
+        let inside = match self.projection {
             Projection::Perspective => {
-                let eye = self.eye();
-                (eye, (through - eye).normalize_or(-back))
+                let depth = self.depth_of(sphere.center);
+                let sides = (edge * depth - across) / (Vec2::ONE + edge * edge).map(f32::sqrt);
+                sides.min_element().min(depth - self.near)
             }
-            Projection::Orthographic => (through + back * self.distance, -back),
+            Projection::Orthographic => (edge * self.distance - across).min_element(),
+        };
+        if inside < -radius {
+            Visibility::Hidden
+        } else if inside >= radius {
+            Visibility::Whole
+        } else {
+            Visibility::Partial
         }
     }
 }
@@ -235,12 +418,22 @@ mod tests {
         })
     }
 
+    fn silhouette(projection: Projection, points: &[Vec3], reach: f32) -> Silhouette {
+        let mut builder = SilhouetteBuilder::new(projection, reach);
+        points.iter().for_each(|&point| builder.add(point));
+        builder.finish()
+    }
+
     fn overview(extent: Vec3, viewport: Vec2) -> Camera {
-        Camera::fitted(corners(extent), extent.length(), viewport)
+        let points: Vec<Vec3> = corners(extent).collect();
+        let silhouette = silhouette(Projection::Perspective, &points, extent.length());
+        Camera::fitted(&silhouette, extent.length(), viewport)
     }
 
     fn top_down(extent: Vec3, viewport: Vec2) -> Camera {
-        Camera::top_down(corners(extent), extent.length(), viewport)
+        let points: Vec<Vec3> = corners(extent).collect();
+        let silhouette = silhouette(Projection::Orthographic, &points, extent.length());
+        Camera::top_down(&silhouette, extent.length(), viewport)
     }
 
     fn clip_to_pixel(camera: &Camera, point: Vec3) -> Vec2 {
@@ -271,7 +464,7 @@ mod tests {
             if let Some(projected) = camera.project(point, VIEWPORT) {
                 let expected = clip_to_pixel(&camera, point);
                 prop_assert!((projected.position - expected).length() < 0.25);
-                let (origin, direction) = camera.ray(projected.position, VIEWPORT);
+                let (origin, direction) = camera.lens(VIEWPORT).ray(projected.position);
                 let miss = (point - origin).cross(direction).length();
                 prop_assert!(miss < 0.05, "ray misses by {miss}");
             }
@@ -293,6 +486,48 @@ mod tests {
                 prop_assert!(camera.pitch <= FRAC_PI_2 && camera.pitch >= MIN_PITCH);
                 prop_assert!(camera.distance >= camera.scene_radius * 0.0019);
                 prop_assert!(camera.target.length() <= camera.scene_radius * 2.001);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn a_silhouette_frames_like_the_whole_scene(
+            points in prop::collection::vec(prop::array::uniform3(-50.0f32..50.0), 1..3_000),
+            squash in prop::array::uniform3(prop_oneof![Just(1.0f32), Just(0.01), Just(0.0)]),
+            size in (500.0f32..3000.0, 200.0f32..1000.0),
+            parts in 1usize..5,
+        ) {
+            let viewport = Vec2::from(size);
+            let points: Vec<Vec3> = points
+                .into_iter()
+                .map(|point| Vec3::from(point) * Vec3::from(squash))
+                .collect();
+            let reach = points.iter().map(|point| point.length()).fold(0.0, f32::max);
+            for projection in [Projection::Perspective, Projection::Orthographic] {
+                let mut whole = SilhouetteBuilder::new(projection, reach);
+                for part in points.chunks(points.len().div_ceil(parts)) {
+                    let mut builder = SilhouetteBuilder::new(projection, reach);
+                    part.iter().for_each(|&point| builder.add(point));
+                    whole.merge(&builder);
+                }
+                let camera = Camera::preset(projection, reach);
+                let [right, up, back] = camera.basis();
+                let every = |axis: Vec3| {
+                    points.iter().map(|point| Vec2::new(point.dot(axis), point.dot(back))).collect()
+                };
+                let exact = Silhouette { sides: [every(right), every(up)] };
+                let exact = camera.framing(&exact, viewport);
+                let framed = camera.framing(&whole.finish(), viewport);
+                prop_assert!(framed.distance <= exact.distance * 1.000_01);
+                let usable = (viewport - 2.0 * FIT_PADDING).max(viewport * 0.7);
+                for &point in &points {
+                    let position = framed.project(point, viewport).unwrap().position;
+                    let excess = (position - viewport * 0.5).abs() - usable * 0.5;
+                    prop_assert!(excess.max_element() < 1.0, "{point} is {excess} outside");
+                }
             }
         }
     }

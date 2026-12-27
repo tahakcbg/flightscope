@@ -2,7 +2,7 @@ struct Scene {
     view_projection: mat4x4f,
     viewport: vec2f,
     line_width: f32,
-    played: u32,
+    mark_radius: f32,
     floor_z: f32,
     grid_step: f32,
     fade_near: f32,
@@ -10,8 +10,8 @@ struct Scene {
     grid_min: vec2f,
     grid_max: vec2f,
     grid_phase: vec2f,
-    marker_radius: f32,
-    played_share: f32,
+    playhead: vec3f,
+    played: u32,
     background: vec4f,
     route: vec4f,
     route_ahead: vec4f,
@@ -39,20 +39,33 @@ struct LineVertex {
     @location(2) @interpolate(flat) played_until: f32,
 }
 
+fn played_share(start: vec3f, end: vec3f, first: u32, last: u32) -> f32 {
+    if scene.played >= last {
+        return 2.0;
+    }
+    let along = end - start;
+    let length_squared = dot(along, along);
+    if scene.played < first || length_squared == 0.0 {
+        return -1.0;
+    }
+    return clamp(dot(scene.playhead - start, along) / length_squared, 0.0, 1.0);
+}
+
 @vertex
 fn line_vertex(
-    @location(0) start: vec4f,
-    @location(1) end: vec4f,
+    @location(0) start: vec3f,
+    @location(1) start_tag: u32,
+    @location(2) end: vec3f,
+    @location(3) end_tag: u32,
     @builtin(vertex_index) corner: u32,
-    @builtin(instance_index) sample: u32,
 ) -> LineVertex {
     var out: LineVertex;
     out.position = OUTSIDE;
-    if start.w < 0.5 {
+    if (start_tag & 1u) == 0u {
         return out;
     }
-    var a = start.xyz;
-    var b = end.xyz;
+    var a = start;
+    var b = end;
     if FLATTEN {
         a.z = scene.floor_z;
         b.z = scene.floor_z;
@@ -92,12 +105,7 @@ fn line_vertex(
     clip = vec4f(clip.xy + offset * clip.w, clip.zw);
     out.position = clip;
     out.along = select(from_share, to_share, at_end);
-    out.played_until = -1.0;
-    if sample < scene.played {
-        out.played_until = 2.0;
-    } else if sample == scene.played && scene.played_share > 0.0 {
-        out.played_until = scene.played_share;
-    }
+    out.played_until = played_share(start, end, start_tag >> 1u, end_tag >> 1u);
     return out;
 }
 
@@ -145,45 +153,74 @@ fn floor_fragment(in: FloorVertex) -> @location(0) vec4f {
     return vec4f(faded(color, in.depth).rgb, max(minor, major));
 }
 
-struct MarkerVertex {
+const LAST_VALID = 1u;
+const FIRST_RECOVERED = 2u;
+const ISOLATED = 4u;
+
+struct MarkVertex {
     @builtin(position) position: vec4f,
-    @location(0) local: vec2f,
-    @location(1) @interpolate(flat) kind: u32,
+    @location(0) offset: vec2f,
+    @location(1) @interpolate(flat) kinds: u32,
+}
+
+fn dot_radius() -> f32 {
+    return scene.line_width * 1.25;
 }
 
 @vertex
-fn marker_vertex(
-    @location(0) marker: vec4f,
+fn mark_vertex(
+    @location(0) center: vec3f,
+    @location(1) kinds: u32,
     @builtin(vertex_index) corner: u32,
-) -> MarkerVertex {
-    let local = vec2f(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0;
-    var clip = scene.view_projection * vec4f(marker.xyz, 1.0);
-    var out: MarkerVertex;
-    out.kind = u32(marker.w);
-    let radius = select(scene.marker_radius, scene.line_width * 1.25, out.kind == 2u);
-    out.local = local * (radius + 1.0) / radius;
-    let offset = local * (radius + 1.0) / (scene.viewport * 0.5);
-    out.position = vec4f(clip.xy + offset * clip.w, clip.z, clip.w);
+) -> MarkVertex {
+    var out: MarkVertex;
+    out.kinds = kinds;
+    var radius = 0.0;
+    if (kinds & (LAST_VALID | FIRST_RECOVERED)) != 0u {
+        radius = scene.mark_radius;
+    }
+    if (kinds & ISOLATED) != 0u {
+        radius = max(radius, dot_radius());
+    }
+    let side = vec2f(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0;
+    out.offset = side * (radius + 1.0);
+    let clip = scene.view_projection * vec4f(center, 1.0);
+    out.position = vec4f(clip.xy + out.offset / (scene.viewport * 0.5) * clip.w, clip.zw);
     if clip.z < 0.0 {
         out.position = OUTSIDE;
     }
     return out;
 }
 
+fn over(below: vec4f, color: vec3f, coverage: f32) -> vec4f {
+    return vec4f(mix(below.rgb, color, coverage), mix(below.a, 1.0, coverage));
+}
+
+fn gap_edge(below: vec4f, distance: f32, softness: f32) -> vec4f {
+    let coverage = 1.0 - smoothstep(1.0 - softness, 1.0, distance);
+    let ring = smoothstep(0.62 - softness, 0.62, distance);
+    return over(below, mix(scene.background.rgb, scene.gap.rgb, ring), coverage);
+}
+
 @fragment
-fn marker_fragment(in: MarkerVertex) -> @location(0) vec4f {
-    var distance = length(in.local);
-    if in.kind == 1u {
-        distance = (abs(in.local.x) + abs(in.local.y)) * 0.92;
+fn mark_fragment(in: MarkVertex) -> @location(0) vec4f {
+    let round = length(in.offset);
+    let ring = round / scene.mark_radius;
+    let diamond = (abs(in.offset.x) + abs(in.offset.y)) * 0.92 / scene.mark_radius;
+    let spot = round / dot_radius();
+    let softness = fwidth(vec3f(ring, diamond, spot));
+    var color = vec4f(0.0);
+    if (in.kinds & LAST_VALID) != 0u {
+        color = gap_edge(color, ring, softness.x);
     }
-    let softness = fwidth(distance);
-    let inside = 1.0 - smoothstep(1.0 - softness, 1.0, distance);
-    if inside <= 0.0 {
+    if (in.kinds & FIRST_RECOVERED) != 0u {
+        color = gap_edge(color, diamond, softness.y);
+    }
+    if (in.kinds & ISOLATED) != 0u {
+        color = over(color, scene.route.rgb, 1.0 - smoothstep(1.0 - softness.z, 1.0, spot));
+    }
+    if color.a <= 0.0 {
         discard;
     }
-    if in.kind == 2u {
-        return vec4f(scene.route.rgb, inside);
-    }
-    let ring = smoothstep(0.62 - softness, 0.62, distance);
-    return vec4f(mix(scene.background.rgb, scene.gap.rgb, ring), inside);
+    return vec4f(color.rgb / color.a, color.a);
 }

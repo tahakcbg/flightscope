@@ -2,14 +2,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use flightscope_core::{
-    Cancelled, Channel, Flight, FlightLog, GapThreshold, ImportError, JobControl, Playback,
-    Pyramid, SAMPLE_FLIGHT, TimeWindow, import, open,
+    Cancelled, Channel, Estimate, Flight, FlightLog, GapThreshold, ImportError, JobControl,
+    Playback, Pyramid, SAMPLE_FLIGHT, TimeWindow, import, open,
 };
 
-use glam::Vec2;
+use glam::{DVec3, Vec2, Vec3};
 
+use crate::buffers::{Gpu, OutOfMemory, RouteBuffers, UploadError};
 use crate::camera::Camera;
-use crate::route::Route;
+use crate::route::{Geometry, Route};
 use crate::time_axis::full_window;
 
 pub const SAMPLE_NAME: &str = "Sample flight";
@@ -19,6 +20,8 @@ pub struct Recording {
     pub name: String,
     pub flight: Flight,
     pub route: Route,
+    /// Nothing if there is no GPU to draw with.
+    pub buffers: Option<Result<RouteBuffers, OutOfMemory>>,
     altitude: Arc<Pyramid>,
     speed: Arc<Pyramid>,
 }
@@ -27,6 +30,7 @@ impl Recording {
     pub fn load(
         path: Option<&Path>,
         threshold: GapThreshold,
+        gpu: Option<&Gpu>,
         control: &JobControl,
     ) -> Result<Self, ImportError> {
         let (log, name) = match path {
@@ -36,13 +40,14 @@ impl Recording {
             }
             None => (import(SAMPLE_FLIGHT, control)?, SAMPLE_NAME.to_owned()),
         };
-        Ok(Self::new(name, log, threshold, control)?)
+        Ok(Self::new(name, log, threshold, gpu, control)?)
     }
 
     fn new(
         name: String,
         log: FlightLog,
         threshold: GapThreshold,
+        gpu: Option<&Gpu>,
         control: &JobControl,
     ) -> Result<Self, Cancelled> {
         let altitude = Arc::new(Pyramid::new(log.channel(Channel::Altitude)));
@@ -50,9 +55,11 @@ impl Recording {
         control.checkpoint()?;
         let flight = Flight::new(Arc::new(log), threshold);
         control.checkpoint()?;
+        let (route, geometry) = Route::new(&flight, control)?;
         Ok(Self {
             name,
-            route: Route::new(&flight),
+            buffers: upload(gpu, &flight, &route, &geometry, control)?,
+            route,
             flight,
             altitude,
             speed,
@@ -62,13 +69,16 @@ impl Recording {
     pub fn with_threshold(
         &self,
         threshold: GapThreshold,
+        gpu: Option<&Gpu>,
         control: &JobControl,
     ) -> Result<Self, Cancelled> {
         let flight = Flight::new(Arc::clone(self.flight.log()), threshold);
         control.checkpoint()?;
+        let (route, geometry) = self.route.with_gaps_of(&flight, control)?;
         Ok(Self {
             name: self.name.clone(),
-            route: Route::new(&flight),
+            buffers: upload(gpu, &flight, &route, &geometry, control)?,
+            route,
             flight,
             altitude: Arc::clone(&self.altitude),
             speed: Arc::clone(&self.speed),
@@ -84,6 +94,23 @@ impl Recording {
             Plot::Altitude => &self.altitude,
             Plot::Speed => &self.speed,
         }
+    }
+}
+
+fn upload(
+    gpu: Option<&Gpu>,
+    flight: &Flight,
+    route: &Route,
+    geometry: &Geometry,
+    control: &JobControl,
+) -> Result<Option<Result<RouteBuffers, OutOfMemory>>, Cancelled> {
+    let Some(gpu) = gpu else {
+        return Ok(None);
+    };
+    match RouteBuffers::upload(gpu, flight, route, geometry, control) {
+        Ok(buffers) => Ok(Some(Ok(buffers))),
+        Err(UploadError::OutOfMemory) => Ok(Some(Err(OutOfMemory))),
+        Err(UploadError::Cancelled) => Err(Cancelled),
     }
 }
 
@@ -210,6 +237,20 @@ impl Session {
 
     pub fn cursor_ms(&self) -> i64 {
         self.playback.cursor_ms()
+    }
+
+    /// The last sample up to the cursor, and where the aircraft is known to have been last.
+    pub fn playhead(&self) -> (u32, Vec3) {
+        let route = &self.recording.route;
+        let cursor = self.cursor_ms();
+        let sample = self.flight().last_sample_at_or_before(cursor).unwrap_or(0);
+        let position = match self.flight().estimate(cursor) {
+            Estimate::Interpolated(at) => {
+                route.local(DVec3::new(at.east_m, at.north_m, at.altitude_m))
+            }
+            _ => route.position(sample),
+        };
+        (sample as u32, position)
     }
 
     pub fn elapsed(&self, time_ms: i64) -> u64 {

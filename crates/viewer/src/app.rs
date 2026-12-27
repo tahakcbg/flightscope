@@ -11,10 +11,11 @@ use flightscope_core::{
     export_interval,
 };
 
+use crate::buffers::Gpu;
 use crate::charts::Charts;
 use crate::jobs::{Job, Latest, Progress};
 use crate::recording::{CameraMove, Preset, Recording, SAMPLE_NAME, Session};
-use crate::scene::{SceneRenderer, SceneView};
+use crate::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
 use crate::theme;
 use crate::time_axis::{full_window, panned, revealing, zoomed};
 use crate::timeline::Timeline;
@@ -101,8 +102,8 @@ pub struct FlightScope {
     generation: u64,
     threshold: GapThreshold,
     threshold_draft: u64,
+    gpu: Option<Gpu>,
     renderer: Option<SceneRenderer>,
-    route_error: Option<String>,
     source: Source,
     import: Latest<Result<Recording, ImportError>>,
     reindex: Latest<Result<Recording, Cancelled>>,
@@ -125,11 +126,11 @@ impl FlightScope {
             generation: 0,
             threshold,
             threshold_draft: threshold.as_millis(),
+            gpu: cc.wgpu_render_state.as_ref().map(Gpu::from),
             renderer: cc
                 .wgpu_render_state
                 .as_ref()
                 .map(|state| SceneRenderer::new(&state.device)),
-            route_error: None,
             source: Source {
                 label: String::new(),
                 total_bytes: None,
@@ -188,8 +189,9 @@ impl FlightScope {
         let threshold = self.threshold;
         self.notice = None;
         self.source = Source { label, total_bytes };
+        let gpu = self.gpu.clone();
         let started = self.import.start(ctx, move |control| {
-            Recording::load(path.as_deref(), threshold, control)
+            Recording::load(path.as_deref(), threshold, gpu.as_ref(), control)
         });
         if let Err(error) = started {
             self.report_error(format!("Cannot start the import: {error}."));
@@ -229,8 +231,9 @@ impl FlightScope {
             self.reindex.cancel();
             return;
         }
+        let gpu = self.gpu.clone();
         let started = self.reindex.start(ctx, move |control| {
-            recording.with_threshold(threshold, control)
+            recording.with_threshold(threshold, gpu.as_ref(), control)
         });
         if let Err(error) = started {
             self.abandon_reindex(&format!("Cannot rebuild the index: {error}."));
@@ -252,14 +255,14 @@ impl FlightScope {
         });
     }
 
-    fn poll_jobs(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
         match self.import.poll(ctx) {
             Ok(Progress::Running) => {
                 if self.import.is_active() {
                     ctx.request_repaint_after_secs(0.05);
                 }
             }
-            Ok(Progress::Finished(Ok(recording))) => self.adopt(ctx, frame, recording),
+            Ok(Progress::Finished(Ok(recording))) => self.adopt(ctx, recording),
             Ok(Progress::Finished(Err(error))) => self.report_error(error.to_string()),
             Ok(Progress::Crashed) => {
                 self.report_error("The import stopped unexpectedly. Open the file again.".into());
@@ -274,7 +277,7 @@ impl FlightScope {
                     session.recording = Arc::new(recording);
                     session.generation = self.generation;
                 }
-                self.upload_route(frame);
+                self.redraw_route();
             }
             Ok(Progress::Crashed) => self.abandon_reindex("The gap index could not be rebuilt."),
             Err(error) => self.abandon_reindex(&format!("Cannot rebuild the index: {error}.")),
@@ -325,29 +328,23 @@ impl FlightScope {
         }
     }
 
-    fn adopt(&mut self, ctx: &egui::Context, frame: &eframe::Frame, recording: Recording) {
+    fn adopt(&mut self, ctx: &egui::Context, recording: Recording) {
         self.reindex.cancel();
         self.generation += 1;
         let title = format!("{} - FlightScope", recording.name);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         let stale_threshold = recording.flight.threshold() != self.threshold;
         self.session = Some(Session::new(recording, self.generation));
-        self.upload_route(frame);
+        self.redraw_route();
         if stale_threshold {
             self.start_reindex(ctx);
         }
     }
 
-    fn upload_route(&mut self, frame: &eframe::Frame) {
-        let (Some(renderer), Some(state), Some(session)) =
-            (&mut self.renderer, frame.wgpu_render_state(), &self.session)
-        else {
-            return;
-        };
-        self.route_error = renderer
-            .upload(&state.device, &state.queue, &session.recording.route)
-            .err()
-            .map(|error| error.to_string());
+    fn redraw_route(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.invalidate();
+        }
     }
 
     fn choose_file(&mut self, ctx: &egui::Context) {
@@ -532,28 +529,33 @@ impl FlightScope {
         session.resize_viewport(glam::Vec2::new(rect.width(), rect.height()));
         let picked = viewport::interact(ui, rect, session, actions);
         let grid_step = viewport::grid_step(session);
-        let unavailable = match (&mut self.renderer, frame.wgpu_render_state()) {
-            _ if self.route_error.is_some() => self.route_error.as_deref(),
-            (Some(renderer), Some(state)) => {
+        let recording = &session.recording;
+        let unavailable = match (
+            &mut self.renderer,
+            frame.wgpu_render_state(),
+            &recording.buffers,
+        ) {
+            (Some(renderer), Some(state), Some(Ok(buffers))) => {
                 let pixels_per_point = ui.pixels_per_point();
                 let limit = state.device.limits().max_texture_dimension_2d as f32;
                 let pixels =
                     |points: f32| (points * pixels_per_point).round().clamp(1.0, limit) as u32;
+                let (played, playhead) = session.playhead();
                 let view = SceneView {
                     camera: session.camera,
                     size: [pixels(rect.width()), pixels(rect.height())],
                     pixels_per_point,
-                    played: session
-                        .flight()
-                        .last_sample_at_or_before(session.cursor_ms())
-                        .unwrap_or(0) as u32,
+                    played,
+                    playhead,
                     grid_step,
+                    pixel_error: PIXEL_ERROR,
                 };
-                let texture = renderer.show(state, &session.recording.route, &view);
+                let texture = renderer.show(state, &recording.route, buffers, &view);
                 viewport::show_image(ui, rect, texture);
                 None
             }
-            _ => Some("No GPU renderer is available, so the 3D view is off."),
+            (_, _, Some(Err(error))) => Some(error.to_string()),
+            _ => Some("No GPU renderer is available, so the 3D view is off.".to_owned()),
         };
         if let Some(reason) = unavailable {
             ui.painter().text(
@@ -620,7 +622,7 @@ impl eframe::App for FlightScope {
         }
         // Input refers to the last frame, so Escape cancels what has just finished unnoticed
         // instead of dismissing its result.
-        self.poll_jobs(&ctx, frame);
+        self.poll_jobs(&ctx);
 
         let previous_hover = self
             .session

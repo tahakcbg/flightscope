@@ -4,10 +4,10 @@ use std::sync::Arc;
 use eframe::egui_wgpu::{RenderState, RendererOptions};
 use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
-use flightscope::recording::Recording;
-use flightscope::route::Route;
-use flightscope::scene::{SceneRenderer, SceneView};
-use flightscope_core::{Flight, GapThreshold, JobControl, import};
+use flightscope::buffers::{Gpu, RouteBuffers};
+use flightscope::route::{Layer, Route};
+use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
+use flightscope_core::{Flight, FlightLog, GapThreshold, JobControl, SAMPLE_FLIGHT, import};
 use glam::{Vec2, Vec3};
 
 const SIZE: [u32; 2] = [960, 640];
@@ -55,37 +55,91 @@ fn is_gap_mark([red, green, blue]: [u8; 3]) -> bool {
     red > 180 && green > 110 && blue < 110
 }
 
+fn is_data(pixel: [u8; 3]) -> bool {
+    is_route(pixel) || is_gap_mark(pixel)
+}
+
 fn state() -> RenderState {
     create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE)
 }
 
-fn sample() -> Recording {
-    Recording::load(None, GapThreshold::default(), &JobControl::default()).unwrap()
+struct Scene {
+    route: Route,
+    buffers: RouteBuffers,
+}
+
+impl Scene {
+    fn new(state: &RenderState, log: FlightLog) -> Self {
+        let control = JobControl::default();
+        let flight = Flight::new(Arc::new(log), GapThreshold::default());
+        let (route, geometry) = Route::new(&flight, &control).unwrap();
+        let gpu = Gpu::from(state);
+        let buffers = RouteBuffers::upload(&gpu, &flight, &route, &geometry, &control).unwrap();
+        Self { route, buffers }
+    }
+
+    fn sample(state: &RenderState) -> Self {
+        let control = JobControl::default();
+        Self::new(state, import(SAMPLE_FLIGHT, &control).unwrap())
+    }
+
+    fn of_rows(state: &RenderState, rows: &str) -> Self {
+        let csv = format!("time_ms,east_m,north_m,altitude_m,speed_mps\n{rows}");
+        Self::new(
+            state,
+            import(csv.as_bytes(), &JobControl::default()).unwrap(),
+        )
+    }
+
+    /// Laps with a gap every 5,000 samples, enough of them for several levels of detail.
+    fn laps(state: &RenderState, count: i64) -> Self {
+        let mut rows = String::new();
+        for index in 0..count {
+            let angle = index as f64 * 0.004;
+            let wave = 1.0 + 0.04 * (angle * 0.37).sin();
+            let (east, north) = (angle.cos() * 100.0 * wave, angle.sin() * 60.0 * wave);
+            let time = index * 100 + index / 5_000 * 60_000;
+            writeln!(rows, "{time},{east},{north},{},5", angle.sin() * 9.0).unwrap();
+        }
+        Self::of_rows(state, &rows)
+    }
+
+    fn view(&self, played: usize) -> SceneView {
+        SceneView {
+            camera: self.route.top_down(viewport()),
+            size: SIZE,
+            pixels_per_point: 1.0,
+            played: played as u32,
+            playhead: self.point(played),
+            grid_step: 20.0,
+            pixel_error: PIXEL_ERROR,
+        }
+    }
+
+    fn point(&self, sample: usize) -> Vec3 {
+        if self.route.is_empty() {
+            return Vec3::ZERO;
+        }
+        self.route.position(sample)
+    }
+
+    fn pixel(&self, view: &SceneView, sample: usize) -> Vec2 {
+        pixel(view, self.point(sample))
+    }
+
+    fn draw(&self, state: &RenderState, renderer: &mut SceneRenderer, view: &SceneView) -> Image {
+        renderer.invalidate();
+        renderer.show(state, &self.route, &self.buffers, view);
+        read(state, renderer.target().unwrap())
+    }
+
+    fn draw_once(&self, state: &RenderState, view: &SceneView) -> Image {
+        self.draw(state, &mut SceneRenderer::new(&state.device), view)
+    }
 }
 
 fn viewport() -> Vec2 {
     Vec2::new(SIZE[0] as f32, SIZE[1] as f32)
-}
-
-fn view(route: &Route, played: u32) -> SceneView {
-    SceneView {
-        camera: route.top_down(viewport()),
-        size: SIZE,
-        pixels_per_point: 1.0,
-        played,
-        grid_step: 20.0,
-    }
-}
-
-fn draw(
-    state: &RenderState,
-    renderer: &mut SceneRenderer,
-    route: &Route,
-    view: &SceneView,
-) -> Image {
-    renderer.upload(&state.device, &state.queue, route).unwrap();
-    renderer.show(state, route, view);
-    read(state, renderer.target().unwrap())
 }
 
 fn read(state: &RenderState, texture: &wgpu::Texture) -> Image {
@@ -120,31 +174,26 @@ fn read(state: &RenderState, texture: &wgpu::Texture) -> Image {
     }
 }
 
-fn pixel(view: &SceneView, [x, y, z, _]: [f32; 4]) -> Vec2 {
-    view.camera
-        .project(Vec3::new(x, y, z), viewport())
-        .unwrap()
-        .position
+fn pixel(view: &SceneView, point: Vec3) -> Vec2 {
+    view.camera.project(point, viewport()).unwrap().position
 }
 
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn the_route_is_drawn_everywhere_except_across_the_gap() {
     let state = state();
-    let recording = sample();
-    let route = &recording.route;
-    let view = view(route, 300);
-    let image = draw(&state, &mut SceneRenderer::new(&state.device), route, &view);
-    let points = route.points();
+    let scene = Scene::sample(&state);
+    let view = scene.view(300);
+    let image = scene.draw_once(&state, &view);
 
-    for index in (0..points.len()).filter(|index| !(195..=206).contains(index)) {
+    for index in (0..scene.route.len()).filter(|index| !(195..=206).contains(index)) {
         assert!(
-            image.any_near(pixel(&view, points[index]), is_route),
+            image.any_near(scene.pixel(&view, index), is_route),
             "sample {index}"
         );
     }
-    let last = pixel(&view, points[200]);
-    let recovered = pixel(&view, points[201]);
+    let last = scene.pixel(&view, 200);
+    let recovered = scene.pixel(&view, 201);
     for step in 15..=85 {
         let chord = last.lerp(recovered, step as f32 / 100.0);
         assert!(
@@ -152,7 +201,7 @@ fn the_route_is_drawn_everywhere_except_across_the_gap() {
             "a line crosses the gap at {step}%"
         );
     }
-    let center = pixel(&view, [0.0, 0.0, 0.0, 0.0]);
+    let center = pixel(&view, Vec3::ZERO);
     let radius = |point: Vec2| (point - center).length();
     let (from, to) = ((last - center).to_angle(), (recovered - center).to_angle());
     for step in 15..=85 {
@@ -175,21 +224,13 @@ fn the_route_is_drawn_everywhere_except_across_the_gap() {
 #[ignore = "needs a GPU adapter"]
 fn the_flown_part_is_brighter() {
     let state = state();
-    let recording = sample();
-    let route = &recording.route;
-    let view = view(route, 100);
-    let image = draw(&state, &mut SceneRenderer::new(&state.device), route, &view);
-    let points = route.points();
-    assert!(image.any_near(pixel(&view, points[50]), is_flown));
-    assert!(!image.any_near(pixel(&view, points[150]), is_flown));
+    let scene = Scene::sample(&state);
+    let view = scene.view(100);
+    let image = scene.draw_once(&state, &view);
+    assert!(image.any_near(scene.pixel(&view, 50), is_flown));
+    assert!(!image.any_near(scene.pixel(&view, 150), is_flown));
 
-    let untouched = SceneView { played: 0, ..view };
-    let image = draw(
-        &state,
-        &mut SceneRenderer::new(&state.device),
-        route,
-        &untouched,
-    );
+    let image = scene.draw_once(&state, &scene.view(0));
     assert_eq!(image.count(is_flown), 0);
 }
 
@@ -197,34 +238,26 @@ fn the_flown_part_is_brighter() {
 #[ignore = "needs a GPU adapter"]
 fn the_ground_shadow_is_not_mistaken_for_the_route() {
     let state = state();
-    let recording = sample();
-    let route = &recording.route;
+    let scene = Scene::sample(&state);
+    let route = &scene.route;
     let view = SceneView {
         camera: route.overview(viewport()),
-        ..view(route, 300)
+        ..scene.view(300)
     };
-    let image = draw(&state, &mut SceneRenderer::new(&state.device), route, &view);
+    let image = scene.draw_once(&state, &view);
     let floor = route.local(route.floor().min).z;
-    let on_screen: Vec<Vec2> = route
-        .points()
-        .iter()
-        .map(|&point| pixel(&view, point))
+    let on_screen: Vec<Vec2> = (0..route.len())
+        .map(|index| scene.pixel(&view, index))
         .collect();
     let mut checked = 0;
-    for &[x, y, _, _] in route.points() {
-        let shadow = pixel(&view, [x, y, floor, 0.0]);
+    for index in 0..route.len() {
+        let shadow = pixel(&view, scene.point(index).with_z(floor));
         if on_screen.iter().all(|point| point.distance(shadow) > 12.0) {
             assert!(!image.any_near(shadow, is_route), "{shadow}");
             checked += 1;
         }
     }
     assert!(checked > 300, "{checked}");
-}
-
-fn small_route(rows: &str) -> Route {
-    let csv = format!("time_ms,east_m,north_m,altitude_m,speed_mps\n{rows}");
-    let log = import(csv.as_bytes(), &JobControl::default()).unwrap();
-    Route::new(&Flight::new(Arc::new(log), GapThreshold::default()))
 }
 
 #[test]
@@ -237,106 +270,171 @@ fn isolated_and_stationary_samples_stay_visible() {
         "0,5,5,5,0\n100,5,5,5,0\n200,5,5,5,0\n",
         "0,5,5,0,0\n100,5,5,0,0\n",
     ] {
-        let route = small_route(rows);
-        let view = view(&route, 0);
-        let image = draw(&state, &mut renderer, &route, &view);
-        assert!(
-            image.any_near(pixel(&view, route.points()[0]), is_route),
-            "{rows:?}"
-        );
+        let scene = Scene::of_rows(&state, rows);
+        let view = scene.view(0);
+        let image = scene.draw(&state, &mut renderer, &view);
+        assert!(image.any_near(scene.pixel(&view, 0), is_route), "{rows:?}");
     }
-    let empty = small_route("");
-    let view = view(&empty, 0);
-    let image = draw(&state, &mut renderer, &empty, &view);
+    let empty = Scene::of_rows(&state, "");
+    let image = empty.draw(&state, &mut renderer, &empty.view(0));
     assert_eq!(image.count(is_route), 0);
 }
 
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn a_reduced_route_still_covers_every_sample_and_no_gap() {
+fn the_flown_part_ends_at_the_aircraft_between_two_samples() {
+    let state = state();
+    let scene = Scene::of_rows(&state, "0,0,0,5,1\n500,100,0,5,1\n1000,100,60,5,1\n");
+    let mut view = scene.view(0);
+    let [start, end] = [0, 1].map(|sample| scene.point(sample));
+    for share in [0.25, 0.5, 0.8] {
+        view.playhead = start.lerp(end, share);
+        let image = scene.draw_once(&state, &view);
+        let at = |share| pixel(&view, start.lerp(end, share));
+        assert!(image.any_near(at(share - 0.04), is_flown), "{share}");
+        assert!(!image.any_near(at(share + 0.04), is_flown), "{share}");
+    }
+}
+
+fn vertex_count(scene: &Scene, layer: Layer, view: &SceneView) -> u32 {
+    let lens = view.camera.lens(viewport());
+    let runs = scene.route.visible(layer, &lens, 0.0, view.pixel_error);
+    runs.iter()
+        .map(|run| run.vertices.end - run.vertices.start)
+        .sum()
+}
+
+/// Compares a scene with the same one drawn from every sample. Whatever either of them shows
+/// has to be in the other one within two pixels.
+fn check_simplified(
+    state: &RenderState,
+    scene: &Scene,
+    layer: Layer,
+    simple: &SceneView,
+    matches: fn([u8; 3]) -> bool,
+    may_cover: fn([u8; 3]) -> bool,
+) {
+    let full = SceneView {
+        pixel_error: 0.0,
+        ..*simple
+    };
+    let [few, all] = [simple, &full].map(|view| vertex_count(scene, layer, view));
+    assert!(few * 4 < all * 3, "{few} of {all}");
+    let images = [simple, &full].map(|view| scene.draw_once(state, view));
+    for (one, other) in [(0, 1), (1, 0)] {
+        let count = images[one].count(matches);
+        assert!(count > 300, "{count} pixels in image {one}");
+        for y in 3..SIZE[1] - 3 {
+            for x in 3..SIZE[0] - 3 {
+                let position = Vec2::new(x as f32, y as f32);
+                assert!(
+                    !matches(images[one].at(position))
+                        || images[other].any_near(position, may_cover),
+                    "{position} in image {one}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn simplified_routes_look_like_the_full_ones() {
     let state = state();
     let mut rows = String::new();
-    for index in (0..6_000).filter(|index| !(2_000..2_400).contains(index)) {
-        let (north, east) = (f64::from(index) * 0.001).sin_cos();
+    for index in 0..60_000 {
+        let (sin, cos) = (f64::from(index) * 1e-4).sin_cos();
+        let radius = 100.0 + 0.25 * (f64::from(index) * 0.2).sin();
         writeln!(
             rows,
-            "{},{},{},5,1",
+            "{},{},{},5,5",
             index * 100,
-            east * 100.0,
-            north * 60.0
+            cos * radius,
+            sin * radius
         )
         .unwrap();
     }
-    let route = small_route(&rows);
-    let mut view = view(&route, 0);
-    assert!(route.coarsest_faithful(&view.camera, viewport()).is_some());
-    view.played = 1_234;
-    let image = draw(
-        &state,
-        &mut SceneRenderer::new(&state.device),
-        &route,
-        &view,
-    );
-    let [last, recovered] = [1_999, 2_000].map(|index| pixel(&view, route.points()[index]));
-    for (index, &point) in route.points().iter().enumerate() {
-        let position = pixel(&view, point);
-        let is_under_a_marker = position.distance(last).min(position.distance(recovered)) < 9.0;
-        assert!(
-            is_under_a_marker || image.any_near(position, is_route),
-            "sample {index}"
-        );
+    let scene = Scene::of_rows(&state, &rows);
+    for camera in [
+        scene.route.top_down(viewport()),
+        scene.route.overview(viewport()),
+    ] {
+        let mut view = SceneView {
+            camera,
+            ..scene.view(59_999)
+        };
+        let centred = viewport() * 0.5 - scene.pixel(&view, 0);
+        view.camera.pan(centred, viewport());
+        view.camera.zoom(3.0);
+        check_simplified(&state, &scene, Layer::Line, &view, is_flown, is_data);
     }
-    for step in 15..=85 {
-        assert!(!image.any_near(last.lerp(recovered, step as f32 / 100.0), is_route));
-    }
-    assert!(image.any_near(pixel(&view, route.points()[1_200]), is_flown));
-    assert!(!image.any_near(pixel(&view, route.points()[1_270]), is_flown));
+}
 
-    view.camera.zoom(400.0);
-    assert_eq!(route.coarsest_faithful(&view.camera, viewport()), None);
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn thinned_marks_look_like_all_of_them() {
+    let state = state();
+    let mut rows = String::new();
+    for index in 0..60_000 {
+        let angle = f64::from(index) * 2.399_963;
+        let radius = 38.0 + f64::from(index % 20_000) * 2e-5;
+        let (east, north) = (angle.cos() * radius, angle.sin() * radius * 0.6);
+        writeln!(rows, "{},{east},{north},{},5", index * 9_000, radius * 0.2).unwrap();
+    }
+    let scene = Scene::of_rows(&state, &rows);
+    for (camera, zoom) in [
+        (scene.route.top_down(viewport()), 1.5),
+        (scene.route.overview(viewport()), 1.0),
+    ] {
+        let mut view = SceneView {
+            camera,
+            ..scene.view(0)
+        };
+        let centred = viewport() * 0.5 - scene.pixel(&view, 0);
+        view.camera.pan(centred, viewport());
+        view.camera.zoom(zoom);
+        check_simplified(&state, &scene, Layer::Marks, &view, is_data, is_data);
+    }
 }
 
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn unchanged_views_and_sizes_reuse_the_same_texture() {
     let state = state();
-    let recording = sample();
-    let route = &recording.route;
+    let scene = Scene::sample(&state);
     let mut renderer = SceneRenderer::new(&state.device);
-    let mut view = view(route, 0);
-    draw(&state, &mut renderer, route, &view);
+    let mut view = scene.view(0);
+    let id = renderer.show(&state, &scene.route, &scene.buffers, &view);
     let target = renderer.target().unwrap().clone();
-    let id = renderer.show(&state, route, &view);
     view.played = 200;
-    assert_eq!(renderer.show(&state, route, &view), id);
+    view.playhead = scene.point(200);
+    assert_eq!(
+        renderer.show(&state, &scene.route, &scene.buffers, &view),
+        id
+    );
     assert_eq!(renderer.target(), Some(&target));
     view.size = [640, 480];
-    assert_eq!(renderer.show(&state, route, &view), id);
+    assert_eq!(
+        renderer.show(&state, &scene.route, &scene.buffers, &view),
+        id
+    );
     assert_ne!(renderer.target(), Some(&target));
 }
 
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn repeated_uploads_do_not_accumulate_buffers() {
+fn replaced_recordings_and_sizes_leave_nothing_behind() {
     let state = state();
-    let recording = sample();
-    let route = &recording.route;
     let mut renderer = SceneRenderer::new(&state.device);
-    let view = view(route, 0);
-    let settled = |state: &RenderState| {
-        state
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-        state
-            .device
-            .generate_allocator_report()
-            .map(|report| report.total_allocated_bytes)
-    };
-    draw(&state, &mut renderer, route, &view);
-    let before = settled(&state);
-    for _ in 0..50 {
-        draw(&state, &mut renderer, route, &view);
+    let small = Scene::sample(&state);
+    let expected = small.draw(&state, &mut renderer, &small.view(120));
+    for round in 1..=6 {
+        let large = Scene::laps(&state, 20_000 * round);
+        let mut view = large.view(0);
+        view.size = [640 + 64 * round as u32, 480];
+        renderer.show(&state, &large.route, &large.buffers, &view);
+        drop(large);
+        let image = small.draw(&state, &mut renderer, &small.view(120));
+        assert!(image.pixels == expected.pixels, "round {round}");
     }
-    assert!(settled(&state) <= before);
 }
