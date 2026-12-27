@@ -1,6 +1,6 @@
 # Measured performance
 
-"Before" is commit `5b093d5`, the last one before this work. "Now" is the current code. Both were built the same way and measured on the same day with the same files.
+"Before" is commit `5b093d5`, and "now" is `758289a`, where the work on speed ended. Both were built the same way and measured on the same day with the same files. The interface was rebuilt after that. [The last section of results](#the-current-interface) compares it with `758289a`. Apart from comments, their code is the code that was measured.
 
 ## Conditions
 
@@ -91,7 +91,9 @@ The display sets the pace before and after, so frames are not faster. CPU time p
 
 A file is on screen 166 to 286 ms after the program starts, and 39 ms after it is opened in a running window (p50 of 20, p95 52 ms). In 10 s of idling the window drew no frames and used 0.01 s of processor time.
 
-**Known problem.** While the probe resizes the window from code, macOS sometimes hands out no drawable for a second at a time, and the window freezes for that long. It comes in episodes. The earlier version and an empty eframe window do the same, so the cause is outside this code, but it is not understood and not fixed.
+## Known problem
+
+While the probe resizes the window from code, macOS sometimes hands out no drawable for a second at a time, and the window freezes for that long. It depends on the display. On the built-in 120 Hz display, five runs had no such stall. On an external 79 Hz display, one run had 59 in 360 frames, with never more than 7.5 ms of work by the program in a frame, one was stopped after five minutes, and shorter ones had none. A shorter or longer frame queue and presenting without vsync did not reliably prevent it. The earlier versions and an empty eframe window do the same, so the cause is outside this code. It is not understood and not fixed. `probe drag` counts stalls while you resize by hand.
 
 ## Memory
 
@@ -104,6 +106,36 @@ A file is on screen 166 to 286 ms after the program starts, and 39 ms after it i
 | Viewer, isolated samples, 1 and 20 imports | 1,057 and 2,292 MB | 516 and 691 MB |
 
 The peak covers two complete recordings, because the old one stays open during an import.
+
+## The current interface
+
+Measured on 28 December 2026 on the same machine, `758289a` against the current code.
+
+| Displayed at 3840 x 1834 px, 120 Hz, one million samples | n | Interval p50 | p95 | CPU p50 | CPU p95 |
+| --- | --- | --- | --- | --- | --- |
+| Playback, `758289a` | 600 | 8.61 ms | 13.59 ms | 2.98 ms | 3.45 ms |
+| Playback | 600 | 8.31 ms | 10.98 ms | 2.28 ms | 3.66 ms |
+| Playback and orbit, `758289a` | 600 | 8.51 ms | 13.06 ms | 2.86 ms | 3.27 ms |
+| Playback and orbit | 600 | 8.27 ms | 11.47 ms | 2.40 ms | 3.66 ms |
+| Playback and orbit, coloured by altitude | 600 | 8.32 ms | 11.17 ms | 2.33 ms | 3.57 ms |
+| Playback and orbit, coloured by speed | 600 | 8.38 ms | 11.25 ms | 2.19 ms | 3.62 ms |
+| Playback, zooming the plots | 600 | 8.29 ms | 11.04 ms | 2.59 ms | 3.68 ms |
+| Playback, pointer moving over a plot | 600 | 8.27 ms | 11.72 ms | 2.33 ms | 3.56 ms |
+| Dragging the time cursor | 600 | 8.31 ms | 11.10 ms | 2.30 ms | 3.58 ms |
+| Going from gap to gap | 600 | 8.39 ms | 11.56 ms | 2.37 ms | 3.83 ms |
+
+The display still sets the pace. With ten million samples of loops the interval is about 27 ms, as before, because the GPU has that much to draw.
+
+| GPU, one million rows, p50 | Repeated lap | Loops | Isolated samples |
+| --- | --- | --- | --- |
+| Overview | 0.18 ms | 2.9 ms | 14 ms |
+| Overview, a third of the time selected | 0.82 ms | 5.9 ms | 15 ms |
+| Overview, coloured by speed | 3.0 ms | 4.3 ms | not offered |
+| First use of the interval outline | 2.1 ms | 4.1 ms | 2.3 ms |
+
+In four runs that alternated with `758289a`, loading, new thresholds and the overview of loops took the same time, and the overview of isolated samples went from 18.6 to 14.4 ms. Loading ten million samples into the open window went from 627 to 663 ms (p50). The peak footprint of the viewer was 722 MB for one million samples and 3.3 GB for ten million, 3% and 2% less than `758289a`. An idle window still draws no frames.
+
+Colouring by speed needs every sample. With ten million it took 50 ms a frame, so it is not offered above two million.
 
 ## Repeat it
 

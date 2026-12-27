@@ -32,7 +32,9 @@ An interval is a gap when it is strictly longer than the threshold, 500 ms by de
 
 The median interval is a plain description of the file. It counts every interval, gaps included, and takes the upper middle one when their number is even.
 
-The number of samples missing from a gap is an estimate and assumes that the recorder kept its rate. It is given only when that is plausible: at least eight connected intervals, of which the middle three quarters lie within 25% of their median. Irregular recordings, and recordings where every interval is a gap, have no estimate.
+The number of samples missing from a gap is an estimate and assumes that the recorder kept its rate. It is given only when that is plausible: at least eight connected intervals, of which the middle three quarters lie within 25% of their median. The 25% is rounded down to whole milliseconds, the resolution of the format. With a median of 4 to 7 ms an interval may be off by 1 ms, and below 4 ms by nothing, so a 400 Hz log that alternates between 2 and 3 ms has no estimate. Neither do irregular recordings, or recordings where every interval is a gap.
+
+When the threshold is shorter than the median interval, at least half of the intervals are gaps. The viewer then says so and offers two and a half median intervals, rounded up to two digits, as the threshold. It never changes the threshold by itself.
 
 Between connected samples, values are linear estimates and are labelled as such. Inside a gap, before the first sample and after the last, there is no value.
 

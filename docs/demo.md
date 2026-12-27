@@ -1,13 +1,14 @@
-# 45-second demo
+# One-minute demo
 
-Start with `cargo run --locked --release -p flightscope -- --sample`.
+Start with `cargo run --locked --release -p flightscope -- --demo`. The flight is synthetic: a survey of parallel lines, a climbing circle and a landing, with gaps of 7.4 and 0.9 seconds.
 
 | Time | Do | Say |
 | --- | --- | --- |
-| 0:00 | Leave the window as it opens | This is a one-minute recorded flight: the path in 3D, altitude and speed below, exact values on the right. |
-| 0:07 | Press Space, then `]` to double the speed | Playback follows the recorded time. |
-| 0:14 | Press Space to pause, then G | At 22.5 seconds there is no position. The log has nothing for five seconds, so the path and both plots stop. |
-| 0:22 | Point at the inspector | It shows the last valid sample and how old it is. It does not guess. |
-| 0:28 | Press R | This is the first sample after the gap. |
-| 0:32 | Shift-drag from 0:18 to 0:27 on a plot, press Z | I can select the interval around the gap and look closer. |
-| 0:39 | Click Export CSV | And save it in the original format for someone else to check. |
+| 0:00 | Leave the window as it opens | This is a recorded five-minute flight: the path in 3D, altitude and speed below, exact values on the right. |
+| 0:06 | Press Space, then `]` three times | Playback follows the recorded time. The arrow is the direction of travel, worked out from the samples. |
+| 0:16 | Press Space to pause, then G | This is the first gap. Nothing was recorded for 7.4 seconds, so the route and both plots stop. |
+| 0:24 | Point at the inspector | It lists both ends of the gap with their line in the file. It does not guess what happened between them. |
+| 0:31 | Press R | This is the first sample after the gap. |
+| 0:36 | Click Speed at the top of the 3D view | Here the route is coloured by speed. The turns are slower than the lines. |
+| 0:42 | Shift-drag across the gap on a plot, press Z | I select the time around the gap and look closer. The same part is outlined in 3D. |
+| 0:51 | Click Export CSV | I can save it in the original format for someone else to check. |
