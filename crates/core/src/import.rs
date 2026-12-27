@@ -23,6 +23,8 @@ pub enum ImportError {
     Open { path: PathBuf, source: io::Error },
     #[error("Reading stopped near line {line}: {source}. Copy the file locally and open it again.")]
     Read { line: u64, source: io::Error },
+    #[error("The file changed while it was read. Open it again once it is complete.")]
+    Changed,
     #[error("The file is empty. Expected a header row: {}.", HEADER.join(","))]
     MissingHeader,
     #[error(
@@ -274,16 +276,22 @@ fn import_blocks(
         |(buffer, marks), (region, mut rows)| {
             control.checkpoint()?;
             load(buffer, &region.bytes).map_err(failed(region.first_line))?;
+            let limit = region.lines as usize;
             let mut count = 0;
             parse_block(
                 buffer,
                 region.first_line,
                 marks,
                 |(time_ms, values), line| {
-                    rows.set(count, time_ms, values, line);
+                    if count < limit {
+                        rows.set(count, time_ms, values, line);
+                    }
                     count += 1;
                 },
             )?;
+            if count > limit {
+                return Err(ImportError::Changed);
+            }
             control.advance(buffer.len());
             Ok::<_, ImportError>(count)
         },
@@ -549,4 +557,31 @@ fn compact<T: Copy>(column: &mut Vec<T>, kept: &[Range<usize>]) {
         end += range.len();
     }
     column.truncate(end);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn a_file_with_more_rows_than_were_counted_is_an_error() {
+        let header = HEADER.join(",");
+        let counted = format!("{header}\n{}", "1000,1.0,2.0,3.0,4.0\n".repeat(10));
+        let rows = (counted.len() - header.len() - 1) / 10;
+        let rewritten = format!("{header}\n{}", "1,1,1,1,1\n".repeat(rows));
+        let reads = AtomicUsize::new(0);
+        let result = import_blocks(
+            |buffer, offset| {
+                let is_counting = reads.fetch_add(1, Ordering::SeqCst) < 2;
+                let text = if is_counting { &counted } else { &rewritten };
+                buffer.copy_from_slice(&text.as_bytes()[offset as usize..][..buffer.len()]);
+                Ok(())
+            },
+            counted.len() as u64,
+            &JobControl::default(),
+        );
+        assert!(matches!(result, Err(ImportError::Changed)));
+    }
 }
