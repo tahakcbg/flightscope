@@ -85,7 +85,7 @@ impl Marks {
             mut is_plain,
             ..
         } = fields;
-        is_plain &= time.decimals == 0 && block[start + time.length] == b',';
+        is_plain &= block[start + time.length] == b',';
         if !is_plain {
             return None;
         }
@@ -155,7 +155,7 @@ impl Number {
                 .wrapping_mul(POWERS[decimals.min(GROUP)])
                 .wrapping_add(part.value),
             decimals,
-            length: end - start,
+            length: point - start,
             is_negative,
             is_plain: high.is_numeric
                 && low.is_numeric

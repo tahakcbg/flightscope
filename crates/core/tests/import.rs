@@ -132,6 +132,21 @@ fn line_numbers_survive_line_endings_and_blank_lines() {
 }
 
 #[test]
+fn a_time_with_a_decimal_point_is_rejected_on_every_line() {
+    for time in ["1000.", "-5.", "1000.0"] {
+        for before in ["", "0,1,2,3,4\n"] {
+            let text = format!("{HEADER}{before}{time},1,2,3,4\n");
+            for log in both(text.as_bytes()) {
+                assert!(
+                    matches!(log, Err(ImportError::InvalidTime { .. })),
+                    "{time}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn byte_order_mark_padding_and_quotes_are_accepted() {
     let log = parse_raw(format!("\u{feff}{HEADER} 5 , 1.5,\"2\",3 ,4\n")).unwrap();
     assert_eq!(log.times(), [5]);
