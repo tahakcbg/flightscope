@@ -6,5 +6,5 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --include-ignored
 cargo build --locked --release --workspace
-cargo deny --locked check
 sh scripts/check-commits
+cargo deny --locked check
