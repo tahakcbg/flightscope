@@ -12,7 +12,7 @@ use crate::charts::hover_text;
 use crate::format;
 use crate::labels::Labels;
 use crate::recording::{CameraMove, Preset, Session};
-use crate::scene::{Coloring, MAX_SPEED_SAMPLES, PIXEL_ERROR};
+use crate::scene::{Coloring, PIXEL_ERROR};
 use crate::theme;
 use crate::widgets::Status;
 
@@ -153,14 +153,6 @@ pub fn controls(
 }
 
 fn coloring_switch(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-    let route = &session.recording.route;
-    let speed_refusal = if route.is_sparse() || !route.has_lines() {
-        Some("Needs samples that are connected")
-    } else if route.len() > MAX_SPEED_SAMPLES {
-        Some("Only for recordings of up to 2,000,000 samples")
-    } else {
-        None
-    };
     for (coloring, name, meaning) in [
         (
             Coloring::Speed,
@@ -178,8 +170,8 @@ fn coloring_switch(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
             "Colour the part before the cursor",
         ),
     ] {
-        let refusal = speed_refusal.filter(|_| coloring == Coloring::Speed);
-        let button = Button::new(name).selected(session.coloring == coloring);
+        let refusal = session.recording.refusal(coloring);
+        let button = Button::new(name).selected(session.coloring() == coloring);
         let button = ui
             .add_enabled(refusal.is_none(), button)
             .on_hover_text(meaning)
@@ -210,7 +202,7 @@ fn show_legend(painter: &Painter, rect: Rect, session: &Session) {
         pos2(rect.center().x, line),
         pos2(rect.right(), line),
     );
-    let (unit, decimals) = match session.coloring {
+    let (unit, decimals) = match session.coloring() {
         Coloring::Flown => {
             let (flown, ahead) = bar.split_left_right_at_fraction(0.5);
             painter.rect_filled(flown, 0, theme::ROUTE);
@@ -234,7 +226,7 @@ fn show_legend(painter: &Painter, rect: Rect, session: &Session) {
         }
     }
     painter.add(Shape::mesh(mesh));
-    let [low, high] = session.recording.scale(session.coloring);
+    let [low, high] = session.recording.scale(session.coloring());
     text(
         left,
         Align2::LEFT_CENTER,

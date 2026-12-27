@@ -618,8 +618,8 @@ impl FlightScope {
                 let pixels =
                     |points: f32| (points * pixels_per_point).round().clamp(1.0, limit) as u32;
                 let (played, playhead) = session.place_at(session.cursor_ms());
-                let scale = recording.scale(session.coloring);
-                let base = match session.coloring {
+                let scale = recording.scale(session.coloring());
+                let base = match session.coloring() {
                     Coloring::Speed => 0.0,
                     Coloring::Flown | Coloring::Altitude => recording.route.origin().z,
                 };
@@ -634,7 +634,7 @@ impl FlightScope {
                     selection: session
                         .selection
                         .map(|(start, end)| [start, end].map(|at| session.place_at(at))),
-                    coloring: session.coloring,
+                    coloring: session.coloring(),
                     scale: scale.map(|value| (value - base) as f32),
                 };
                 buffers.prepare(&state.device, &recording.flight, &recording.route, &view);
@@ -864,7 +864,7 @@ fn apply(session: &mut Session, action: Action) {
         Action::ShowAll => session.window = session.full,
         Action::Frame(preset) => session.frame(preset),
         Action::MoveCamera(change) => session.move_camera(change),
-        Action::Color(coloring) => session.coloring = coloring,
+        Action::Color(coloring) => session.color(coloring),
         _ => {}
     }
 }

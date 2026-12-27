@@ -13,7 +13,7 @@ use glam::{DVec3, Vec2};
 use crate::buffers::{OutOfMemory, RouteBuffers, UploadError};
 use crate::camera::{Camera, Side};
 use crate::route::{Geometry, Route};
-use crate::scene::{Coloring, Place};
+use crate::scene::{Coloring, MAX_SPEED_SAMPLES, Place};
 use crate::time_axis::full_window;
 
 /// Where a recording comes from.
@@ -125,6 +125,19 @@ impl Recording {
     }
 
     /// The values at both ends of the colour scale.
+    /// Why the route cannot show these colours, if it cannot.
+    pub fn refusal(&self, coloring: Coloring) -> Option<&'static str> {
+        if coloring != Coloring::Speed {
+            None
+        } else if self.route.is_sparse() || !self.route.has_lines() {
+            Some("Needs samples that are connected")
+        } else if self.route.len() > MAX_SPEED_SAMPLES {
+            Some("Only for recordings of up to 2,000,000 samples")
+        } else {
+            None
+        }
+    }
+
     pub fn scale(&self, coloring: Coloring) -> [f64; 2] {
         let plot = match coloring {
             Coloring::Flown | Coloring::Altitude => Plot::Altitude,
@@ -210,7 +223,7 @@ pub struct Session {
     pub selection_anchor: Option<i64>,
     pub hover_ms: Option<i64>,
     pub camera: Camera,
-    pub coloring: Coloring,
+    coloring: Coloring,
     preset: Option<Preset>,
     viewport: Vec2,
 }
@@ -297,7 +310,18 @@ impl Session {
         self.playback.cursor_ms()
     }
 
-    /// The last sample up to a time, and where the aircraft is known to have been last.
+    pub fn color(&mut self, coloring: Coloring) {
+        self.coloring = coloring;
+    }
+
+    /// The chosen colours, or the usual ones while this recording cannot show them.
+    pub fn coloring(&self) -> Coloring {
+        match self.recording.refusal(self.coloring) {
+            Some(_) => Coloring::Flown,
+            None => self.coloring,
+        }
+    }
+
     /// The last sample up to a time, and where the aircraft is known to have been last.
     pub fn place_at(&self, time_ms: i64) -> Place {
         let route = &self.recording.route;

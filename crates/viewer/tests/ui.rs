@@ -926,6 +926,20 @@ fn events_can_be_narrowed_to_one_kind() {
 }
 
 #[test]
+fn speed_colours_give_way_when_nothing_is_connected() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Color(Coloring::Speed));
+    assert_eq!(session(&app).coloring(), Coloring::Speed);
+    let every_gap = GapThreshold::from_millis(50).unwrap();
+    perform(&mut app, Action::SetThreshold(every_gap));
+    settle(&mut app);
+    assert_eq!(session(&app).coloring(), Coloring::Flown);
+    perform(&mut app, Action::SetThreshold(GapThreshold::default()));
+    settle(&mut app);
+    assert_eq!(session(&app).coloring(), Coloring::Speed);
+}
+
+#[test]
 fn sections_fold_away() {
     let mut app = sample_app();
     app.get_by_label("Rows read 553");
