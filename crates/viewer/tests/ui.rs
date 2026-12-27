@@ -307,6 +307,17 @@ fn plots_seek_select_zoom_and_pan() {
 }
 
 #[test]
+fn selections_are_ordered_and_stay_inside_the_recording() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Select(9_000, 4_000));
+    assert_eq!(session(&app).selection, Some((4_000, 9_000)));
+    perform(&mut app, Action::Select(i64::MIN, i64::MAX));
+    assert_eq!(session(&app).selection, Some((0, 60_000)));
+    perform(&mut app, Action::Select(70_000, 90_000));
+    assert_eq!(session(&app).selection, Some((60_000, 60_000)));
+}
+
+#[test]
 fn interval_keys_mark_both_ends() {
     let mut app = sample_app();
     perform(&mut app, Action::Seek(5_000));
@@ -692,6 +703,43 @@ fn every_recording_draws_from_every_side() {
             assert!(drawn > 60, "{} at {size}: {drawn}", path.display());
         }
         app.set_size(vec2(1440.0, 900.0));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn plots_scale_to_the_visible_part_of_the_line() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("steep.csv");
+    fs::write(&path, format!("{HEADER}0,0,0,100,-3\n100,1,0,200,-7\n")).unwrap();
+    let mut app = rendering_app();
+    open_file(&mut app, &path);
+    let zoom = Action::ZoomTime {
+        anchor_ms: 50,
+        factor: 5.0,
+    };
+    perform(&mut app, zoom);
+    let window = session(&app).window;
+    assert_eq!((window.start_ms, window.end_ms), (40, 60));
+    for (label, rises) in [("Altitude plot", true), ("Horizontal speed plot", false)] {
+        let plot = area(&app, label);
+        let image = app.render().unwrap();
+        let height_at = |x: f32| {
+            let rows = (plot.top() as u32 + 1..plot.bottom() as u32).filter(|&y| {
+                let [red, green, blue, _] = image.get_pixel(x as u32, y).0;
+                blue > 150 && green > 100 && red < 120
+            });
+            let rows: Vec<u32> = rows.collect();
+            assert!((1..8).contains(&rows.len()), "{label} at {x}: {rows:?}");
+            1.0 - (rows[rows.len() / 2] as f32 - plot.top()) / plot.height()
+        };
+        let [start, quarter, middle, end] =
+            [0.03, 0.25, 0.6, 0.97].map(|share| height_at(plot.left() + plot.width() * share));
+        let climb = if rises { end - start } else { start - end };
+        assert!(climb > 0.5, "{label} from {start} to {end}");
+        let slope = (end - start) / 0.94;
+        assert!((quarter - start - slope * 0.22).abs() < 0.02, "{label}");
+        assert!((middle - start - slope * 0.57).abs() < 0.02, "{label}");
     }
 }
 

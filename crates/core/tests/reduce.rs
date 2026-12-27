@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use flightscope_core::{
     Channel, Flight, GapBand, GapThreshold, JobControl, Pyramid, TimeWindow, Trace, import,
+    visible_range,
 };
 use proptest::prelude::*;
 
@@ -201,4 +202,67 @@ fn the_full_integer_range_reduces_without_overflow() {
     let mut bands = Vec::new();
     GapBand::collect(&flight, full_window(&flight), 1000, &mut bands);
     assert_eq!(bands.iter().map(|band| band.gaps).sum::<usize>(), 2);
+}
+
+fn range(flight: &Flight, start_ms: i64, end_ms: i64) -> Option<(f64, f64)> {
+    let values = flight.log().channel(Channel::Altitude);
+    let window = TimeWindow { start_ms, end_ms };
+    visible_range(flight, values, &Pyramid::new(values), window)
+}
+
+#[test]
+fn the_visible_range_follows_the_line_and_not_only_its_samples() {
+    let crossing = flight(&[(0, 100.0), (100, 200.0)], 500);
+    assert_eq!(range(&crossing, 40, 60), Some((140.0, 160.0)));
+    assert_eq!(range(&crossing, 0, 60), Some((100.0, 160.0)));
+    assert_eq!(range(&crossing, 50, 5000), Some((150.0, 200.0)));
+
+    let peak = flight(&[(0, 0.0), (100, -80.0), (200, 40.0)], 500);
+    assert_eq!(range(&peak, 90, 150), Some((-80.0, -20.0)));
+
+    let broken = flight(&[(0, 100.0), (100, 200.0)], 50);
+    assert_eq!(range(&broken, 40, 60), None);
+    assert_eq!(range(&broken, 0, 60), Some((100.0, 100.0)));
+    assert_eq!(range(&broken, 300, 400), None);
+
+    let level = flight(&[(0, 7.0), (100, 7.0)], 500);
+    assert_eq!(range(&level, 40, 60), Some((7.0, 7.0)));
+
+    let extreme = flight(&[(i64::MIN, -4.0), (i64::MAX, 4.0)], u64::MAX);
+    let (low, high) = range(&extreme, -1, 1).unwrap();
+    assert!(low.abs() < 1e-9 && high.abs() < 1e-9, "{low} {high}");
+}
+
+proptest! {
+    #[test]
+    fn the_visible_range_matches_a_walk_along_the_line(
+        samples in recording(),
+        zoom in (0.0f64..1.0, 0.0f64..1.0),
+    ) {
+        let flight = flight(&samples, 11);
+        let (first, last) = flight.log().bounds().unwrap();
+        let at = |share: f64| first + ((last - first) as f64 * share) as i64;
+        let (start, end) = (at(zoom.0.min(zoom.1)), at(zoom.0.max(zoom.1)));
+        let mut expected: Option<(f64, f64)> = None;
+        let mut include = |value: f64| {
+            let (low, high) = expected.unwrap_or((value, value));
+            expected = Some((low.min(value), high.max(value)));
+        };
+        for (_, value) in samples.iter().filter(|(time, _)| (start..=end).contains(time)) {
+            include(*value);
+        }
+        for pair in samples.windows(2) {
+            let [(from, a), (to, b)] = [pair[0], pair[1]];
+            for edge in [start, end] {
+                if to - from <= 11 && from < edge && edge < to {
+                    include(a + (b - a) * ((edge - from) as f64 / (to - from) as f64));
+                }
+            }
+        }
+        let actual = range(&flight, start, end);
+        prop_assert_eq!(actual.is_some(), expected.is_some());
+        if let (Some(actual), Some(expected)) = (actual, expected) {
+            prop_assert!((actual.0 - expected.0).abs() < 1e-9 && (actual.1 - expected.1).abs() < 1e-9);
+        }
+    }
 }

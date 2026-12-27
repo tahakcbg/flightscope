@@ -1,7 +1,7 @@
 use eframe::egui::{
     Align2, Painter, Pos2, Rangef, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2,
 };
-use flightscope_core::{Estimate, GapBand, TimeWindow, Trace};
+use flightscope_core::{Estimate, GapBand, TimeWindow, Trace, visible_range};
 
 use crate::app::Action;
 use crate::format;
@@ -49,13 +49,8 @@ impl CachedTrace {
         let pyramid = session.recording.pyramid(plot);
         self.trace
             .rebuild(flight, values, pyramid, key.window, key.columns);
-        let times = flight.log().times();
-        let first = times.partition_point(|&t| t < key.window.start_ms);
-        let end = times.partition_point(|&t| t <= key.window.end_ms);
-        self.range = pyramid
-            .extrema(values, first..end)
-            .map(|extrema| (values[extrema.min as usize], values[extrema.max as usize]));
-        self.is_envelope = end - first > key.columns * 2;
+        self.range = visible_range(flight, values, pyramid, key.window);
+        self.is_envelope = key.window.samples(flight).len() > key.columns * 2;
         self.key = Some(key);
     }
 }
@@ -318,9 +313,19 @@ impl PlotFrame<'_> {
         draw_selection(&clipped, session, axis, area);
         draw_gap_bands(&clipped, axis, area, bands);
 
+        let window = axis.window;
+        let is_shown =
+            |index: u32| (window.start_ms..=window.end_ms).contains(&times[index as usize]);
         let position = |index: u32| {
-            let index = index as usize;
-            pos2(axis.x_of(times[index]), value_axis.y_of(values[index]))
+            let recorded_ms = times[index as usize];
+            let time_ms = recorded_ms.clamp(window.start_ms, window.end_ms);
+            let value = if time_ms == recorded_ms {
+                None
+            } else {
+                session.flight().value_between(values, time_ms)
+            };
+            let value = value.unwrap_or(values[index as usize]);
+            pos2(axis.x_of(time_ms), value_axis.y_of(value))
         };
         let stroke = if cached.is_envelope {
             Stroke::new(1.0, theme::ENVELOPE)
@@ -333,6 +338,7 @@ impl PlotFrame<'_> {
                 let radius = if spacing >= DOT_SPACING { 2.0 } else { 1.0 };
                 clipped.extend(
                     run.iter()
+                        .filter(|&&index| is_shown(index))
                         .map(|&index| Shape::circle_filled(position(index), radius, theme::ROUTE)),
                 );
             }

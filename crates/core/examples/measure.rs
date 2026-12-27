@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use flightscope_core::{
     Channel, Flight, GapThreshold, JobControl, Pyramid, TimeWindow, Trace, export_interval, open,
-    parallel,
+    parallel, visible_range,
 };
 use serde_json::json;
 
@@ -51,12 +51,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let log = Arc::new(open(&path, &control)?);
     let (first, last) = log.bounds().ok_or("the log has no samples")?;
-    report.times("import", time(repeats, || open(&path, &control)));
+    report.times("import", try_time(repeats, || open(&path, &control))?);
     let bytes = fs::metadata(&path)?.len() as usize;
     let rows = log.report().input_rows;
     report.times(
         "floor: read the file once",
-        time(repeats, || read_only(&path, bytes)),
+        try_time(repeats, || read_only(&path, bytes))?,
     );
     report.times(
         "floor: write the columns once",
@@ -107,7 +107,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut trace = Trace::default();
     let mut reduce = |window| {
         trace.rebuild(&flight, values, &pyramid, window, COLUMNS);
-        black_box(trace.point_count())
+        black_box((
+            trace.point_count(),
+            visible_range(&flight, values, &pyramid, window),
+        ))
     };
     let full = TimeWindow {
         start_ms: first,
@@ -129,9 +132,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let target = folder.path().join("export.csv");
     report.times(
         "export everything",
-        time(repeats.min(5), || {
+        try_time(repeats.min(5), || {
             export_interval(&log, (first, last), &target, &control)
-        }),
+        })?,
     );
 
     println!(
@@ -189,6 +192,18 @@ fn time<T>(count: usize, mut work: impl FnMut() -> T) -> Vec<f64> {
             let elapsed = micros(started);
             drop(result);
             elapsed
+        })
+        .collect()
+}
+
+fn try_time<T, E>(count: usize, mut work: impl FnMut() -> Result<T, E>) -> Result<Vec<f64>, E> {
+    (0..count)
+        .map(|_| {
+            let started = Instant::now();
+            let made = black_box(work())?;
+            let elapsed = micros(started);
+            drop(made);
+            Ok(elapsed)
         })
         .collect()
 }

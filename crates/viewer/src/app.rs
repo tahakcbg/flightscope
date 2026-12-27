@@ -762,7 +762,8 @@ fn apply(session: &mut Session, action: Action) {
             session.selection = Some((start, cursor));
         }
         Action::Select(start, end) => {
-            session.selection = Some((start.max(session.first_ms), end.min(session.last_ms)));
+            let clamped = |time_ms: i64| time_ms.clamp(session.first_ms, session.last_ms);
+            session.selection = Some((clamped(start.min(end)), clamped(start.max(end))));
         }
         Action::ClearSelection => session.selection = None,
         Action::ZoomToSelection => {

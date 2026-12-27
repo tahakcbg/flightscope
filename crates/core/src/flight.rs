@@ -172,6 +172,16 @@ impl Flight {
         }
     }
 
+    /// The interpolated value of one column strictly between two connected samples.
+    pub fn value_between(&self, values: &[f64], time_ms: i64) -> Option<f64> {
+        let Reading::Between { left } = self.locate(time_ms) else {
+            return None;
+        };
+        let times = self.log.times();
+        let share = share_between(times[left], times[left + 1], time_ms);
+        Some(mix(values[left], values[left + 1], share))
+    }
+
     pub fn last_sample_at_or_before(&self, time_ms: i64) -> Option<usize> {
         self.log.count_through(time_ms).checked_sub(1)
     }

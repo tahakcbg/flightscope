@@ -134,6 +134,28 @@ fn join(parts: [Option<Extrema>; 3]) -> Option<Extrema> {
     parts.into_iter().flatten().reduce(Extrema::merge)
 }
 
+/// The lowest and highest value a plot shows in a window, including where a connected line
+/// enters and leaves it.
+pub fn visible_range(
+    flight: &Flight,
+    values: &[f64],
+    pyramid: &Pyramid,
+    window: TimeWindow,
+) -> Option<(f64, f64)> {
+    let samples = window.samples(flight);
+    let inside = pyramid
+        .extrema(values, samples)
+        .map(|extrema| (extrema.low, extrema.high));
+    let edge = |time_ms| {
+        let value = flight.value_between(values, time_ms)?;
+        Some((value, value))
+    };
+    [inside, edge(window.start_ms), edge(window.end_ms)]
+        .into_iter()
+        .flatten()
+        .reduce(|(low, high), (lower, higher)| (low.min(lower), high.max(higher)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeWindow {
     pub start_ms: i64,
