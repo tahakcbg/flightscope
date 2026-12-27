@@ -85,8 +85,12 @@ impl Inspector {
     }
 
     fn estimate(&self, value: f64, status: Status) -> String {
-        let sign = if status == Status::Estimated { "~" } else { "" };
-        format!("{sign}{}", self.number(value))
+        let number = self.number(value);
+        if status == Status::Estimated {
+            format::estimated(&number)
+        } else {
+            number
+        }
     }
 
     fn reading(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {

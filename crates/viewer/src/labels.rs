@@ -3,25 +3,31 @@ use eframe::egui::{Pos2, Rect, Vec2, vec2};
 const CLEARANCE: f32 = 3.0;
 
 /// Finds places for labels, most important first, so that none covers another or leaves the view.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Labels {
     area: Rect,
     taken: Vec<Rect>,
-    line: Vec<Pos2>,
+    leaders: Vec<Segment>,
+    route: Vec<Segment>,
 }
 
+pub type Segment = [Pos2; 2];
+
 impl Labels {
+    const DISTANCES: [f32; 4] = [12.0, 24.0, 40.0, 60.0];
+
     pub fn new(area: Rect) -> Self {
         Self {
             area: area.shrink(CLEARANCE),
             taken: Vec::new(),
-            line: Vec::new(),
+            leaders: Vec::new(),
+            route: Vec::new(),
         }
     }
 
-    /// Prefers places that hide none of these points of the drawn route.
-    pub fn spare(&mut self, line: Vec<Pos2>) {
-        self.line = line;
+    /// Prefers places that hide little of this route.
+    pub fn spare(&mut self, route: Vec<Segment>) {
+        self.route = route;
     }
 
     /// Keeps labels away from something that is drawn anyway.
@@ -38,7 +44,7 @@ impl Labels {
         is_free
     }
 
-    /// Puts a label beside a point, on the preferred side if there is room.
+    /// Puts a label beside a point, on the preferred side if that is as good as the others.
     pub fn beside(&mut self, point: Pos2, size: Vec2, prefers_right: bool) -> Option<Rect> {
         if !self.area.contains(point) {
             return None;
@@ -56,25 +62,41 @@ impl Labels {
             vec2(-side, -1.5),
             vec2(-side, 1.5),
         ];
-        let places = [12.0, 24.0, 40.0].into_iter().flat_map(|distance| {
+        let places = Self::DISTANCES.into_iter().flat_map(|distance| {
             directions.map(|direction| {
                 let half = size * 0.5;
                 let center = point + direction * distance + half * direction_sign(direction);
                 Rect::from_center_size(center, size)
             })
         });
-        let place = places
-            .filter(|&place| self.is_free(place))
-            .min_by_key(|&place| self.hidden_by(place))?;
+        let reach = Rect::from_center_size(point, (size + Vec2::splat(100.0)) * 2.0);
+        let route: Vec<Segment> = self
+            .route
+            .iter()
+            .copied()
+            .filter(|&[from, to]| Rect::from_two_pos(from, to).intersects(reach))
+            .collect();
+        let (place, _) = places
+            .enumerate()
+            .filter(|&(_, place)| self.is_free(place))
+            .map(|(order, place)| (place, order as f32 + self.cost(place, point, &route)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
         self.taken.push(place);
+        self.leaders.extend(leader(place, point));
         Some(place)
     }
 
-    fn hidden_by(&self, rect: Rect) -> usize {
-        self.line
-            .iter()
-            .filter(|&&point| rect.contains(point))
-            .count()
+    /// Points of route that would be hidden, and a price for lines through text.
+    fn cost(&self, place: Rect, point: Pos2, route: &[Segment]) -> f32 {
+        const CROSSING: f32 = 80.0;
+        let hidden: f32 = route.iter().map(|&line| length_inside(line, place)).sum();
+        let is_crossed = |line: Segment, rect: Rect| length_inside(line, rect) > 0.0;
+        let through_text = leader(place, point).map_or(0, |line| {
+            let others = self.taken.iter().filter(|taken| !taken.contains(point));
+            others.filter(|&&taken| is_crossed(line, taken)).count()
+        });
+        let under_lines = self.leaders.iter().filter(|&&line| is_crossed(line, place));
+        hidden + CROSSING * (through_text + under_lines.count()) as f32
     }
 
     fn is_free(&self, rect: Rect) -> bool {
@@ -84,6 +106,33 @@ impl Labels {
                 .iter()
                 .all(|taken| !taken.expand(CLEARANCE).intersects(rect))
     }
+}
+
+/// The line that joins a label to its point, unless it stands right beside it.
+pub fn leader(place: Rect, point: Pos2) -> Option<Segment> {
+    let nearest = place.clamp(point);
+    (nearest.distance(point) > 16.0)
+        .then(|| [point + (nearest - point).normalized() * 8.0, nearest])
+}
+
+fn length_inside([from, to]: Segment, rect: Rect) -> f32 {
+    let along = to - from;
+    let (mut start, mut end) = (0.0_f32, 1.0_f32);
+    for (origin, step, range) in [
+        (from.x, along.x, rect.x_range()),
+        (from.y, along.y, rect.y_range()),
+    ] {
+        if step == 0.0 {
+            if !range.contains(origin) {
+                return 0.0;
+            }
+            continue;
+        }
+        let (a, b) = ((range.min - origin) / step, (range.max - origin) / step);
+        start = start.max(a.min(b));
+        end = end.min(a.max(b));
+    }
+    (end - start).max(0.0) * along.length()
 }
 
 fn direction_sign(direction: Vec2) -> Vec2 {
@@ -134,10 +183,40 @@ mod tests {
         let area = Rect::from_min_max(Pos2::ZERO, pos2(400.0, 300.0));
         let point = pos2(200.0, 150.0);
         let mut labels = Labels::new(area);
-        let line: Vec<Pos2> = (0..200).map(|x| pos2(200.0 + x as f32, 142.0)).collect();
-        labels.spare(line.clone());
+        let route = [pos2(200.0, 142.0), pos2(400.0, 142.0)];
+        labels.spare(vec![route]);
         let label = labels.beside(point, vec2(60.0, 16.0), true).unwrap();
-        assert!(!line.into_iter().any(|point| label.contains(point)));
+        assert_eq!(length_inside(route, label), 0.0);
+    }
+
+    #[test]
+    fn a_leader_goes_around_other_labels() {
+        let area = Rect::from_min_max(Pos2::ZERO, pos2(400.0, 300.0));
+        let point = pos2(200.0, 150.0);
+        let mut labels = Labels::new(area);
+        let above = Rect::from_center_size(pos2(200.0, 122.0), vec2(120.0, 10.0));
+        labels.avoid(above);
+        labels.spare(vec![[pos2(0.0, 150.0), pos2(400.0, 150.0)]]);
+        let label = labels.beside(point, vec2(80.0, 16.0), true).unwrap();
+        let line = leader(label, point);
+        assert!(line.is_none_or(|line| length_inside(line, above) == 0.0));
+    }
+
+    #[test]
+    fn lengths_inside_a_rectangle_are_clipped() {
+        let rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(20.0, 20.0));
+        for (line, expected) in [
+            ([pos2(0.0, 15.0), pos2(40.0, 15.0)], 10.0),
+            ([pos2(12.0, 0.0), pos2(12.0, 15.0)], 5.0),
+            ([pos2(12.0, 12.0), pos2(15.0, 16.0)], 5.0),
+            ([pos2(0.0, 0.0), pos2(40.0, 5.0)], 0.0),
+            ([pos2(15.0, 15.0), pos2(15.0, 15.0)], 0.0),
+        ] {
+            assert!(
+                (length_inside(line, rect) - expected).abs() < 1e-3,
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

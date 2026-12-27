@@ -20,6 +20,7 @@ use crate::theme;
 use crate::time_axis::{full_window, panned, revealing, zoomed};
 use crate::timeline::Timeline;
 use crate::welcome::Welcome;
+use crate::widgets::{at_right, row_width};
 use crate::{format, toolbar, viewport};
 
 const INSPECTOR_WIDTH: f32 = 312.0;
@@ -560,26 +561,35 @@ impl FlightScope {
         let milliseconds =
             |threshold: GapThreshold| format!("{} ms", format::count(threshold.as_millis()));
         Panel::top("advice").frame(bar_frame()).show(ui, |ui| {
+            let [wide, keep] = [("Use", wider), ("Keep", current)]
+                .map(|(verb, threshold)| format!("{verb} {}", milliseconds(threshold)));
+            let buttons = row_width(ui, &[&wide, &keep], theme::SPACE_2);
             ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(format!("Keep {}", milliseconds(current)))
-                        .clicked()
-                    {
-                        self.kept_threshold = Some(current);
-                    }
-                    if ui.button(format!("Use {}", milliseconds(wider))).clicked() {
+                let text = format!(
+                    "Samples are {} apart, longer than the gap threshold of {}, so most of them \
+                     stand alone.",
+                    format::duration(interval),
+                    milliseconds(current)
+                );
+                let size = [
+                    (ui.available_width() - buttons - theme::SPACE_4).max(0.0),
+                    theme::CONTROL_HEIGHT,
+                ];
+                ui.allocate_ui_with_layout(
+                    size.into(),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(size[0]);
+                        ui.add(egui::Label::new(text).truncate());
+                    },
+                );
+                at_right(ui, buttons, |ui| {
+                    if ui.button(wide).clicked() {
                         actions.push(Action::SetThreshold(wider));
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let text = format!(
-                            "Samples are {} apart, longer than the gap threshold of {}, so \
-                                 most of them stand alone.",
-                            format::duration(interval),
-                            milliseconds(current)
-                        );
-                        ui.add(egui::Label::new(text).truncate());
-                    });
+                    if ui.button(keep).clicked() {
+                        self.kept_threshold = Some(current);
+                    }
                 });
             });
         });

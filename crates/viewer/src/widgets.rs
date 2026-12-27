@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
-    Ui, WidgetInfo,
+    self, Align, Align2, Color32, CursorIcon, FontId, Layout, Painter, Pos2, Rect, Response, Sense,
+    Shape, Stroke, Ui, WidgetInfo,
     accesskit::Role,
     pos2,
     text::{LayoutJob, TextWrapping},
@@ -164,9 +164,18 @@ pub fn row_width(ui: &Ui, captions: &[&str], spacing: f32) -> f32 {
         let galley = ui
             .painter()
             .layout_no_wrap(text, theme::body(), theme::TEXT);
-        galley.size().x.ceil() + padding + spacing
+        galley.size().x.ceil() + padding
     };
-    captions.iter().map(width).sum()
+    let gaps = captions.len().saturating_sub(1) as f32 * spacing;
+    captions.iter().map(width).sum::<f32>() + gaps
+}
+
+/// Puts a row of this width at the right end, so that Tab still visits it from left to right.
+pub fn at_right(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
+    let size = vec2(width, theme::CONTROL_HEIGHT);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), content);
+    });
 }
 
 pub fn divider(ui: &mut Ui) {

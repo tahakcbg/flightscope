@@ -124,6 +124,15 @@ pub fn time_step(minimum: u64) -> u64 {
         })
 }
 
+/// Marks a number as an estimate. A sign directly before a minus would look like a second one.
+pub fn estimated(number: &str) -> String {
+    if number.starts_with(|first: char| first.is_ascii_digit()) {
+        format!("~{number}")
+    } else {
+        format!("~ {number}")
+    }
+}
+
 pub fn nice_step(minimum: f64) -> f64 {
     if !minimum.is_finite() || minimum <= 0.0 {
         return 1.0;

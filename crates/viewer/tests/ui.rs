@@ -662,6 +662,39 @@ fn tab_visits_controls_in_reading_order() {
 }
 
 #[test]
+fn a_click_on_the_compass_reaches_the_nearer_end() {
+    let mut app = sample_app();
+    for side in Side::ALL {
+        perform(&mut app, Action::Frame(Preset::From(side)));
+        let end = area(&app, &format!("Look from the {}", side.name())).center();
+        drag(&mut app, end, end, Modifiers::NONE);
+        assert_eq!(session(&app).preset(), Some(Preset::From(side)));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn labels_stand_still_while_the_aircraft_passes() {
+    let mut app = rendering_app();
+    let tags = |app: &App| -> Vec<(String, Pos2)> {
+        let shapes = app.output().shapes.iter();
+        let texts = shapes.filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+            _ => None,
+        });
+        texts
+            .filter(|(text, _)| text.starts_with("Recovered") || text.starts_with("Last valid 0"))
+            .collect()
+    };
+    let before = tags(&app);
+    assert!(before.len() >= 2);
+    for time_ms in [19_900, 22_500, 25_000, 26_000] {
+        perform(&mut app, Action::Seek(time_ms));
+        assert_eq!(tags(&app), before, "{time_ms}");
+    }
+}
+
+#[test]
 fn estimated_numbers_say_so_and_derived_ones_say_where_they_come_from() {
     let mut app = sample_app();
     let times = session(&app).recording.log().times();
@@ -1098,6 +1131,10 @@ fn a_slow_recorder_gets_a_wider_threshold_only_on_request() {
     let mut app = empty_app();
     open_file(&mut app, &path);
     app.get_by_label_contains("Samples are 1.000 s apart");
+    app.get_by_label("Use 2,500 ms").focus();
+    app.run_steps(2);
+    press(&mut app, Modifiers::NONE, Key::Tab);
+    assert!(app.get_by_label("Keep 500 ms").is_focused());
     assert_eq!(session(&app).flight().gap_count(), 199);
     click(&mut app, "Keep 500 ms");
     assert!(app.query_by_label("Use 2,500 ms").is_none());

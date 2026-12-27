@@ -5,7 +5,7 @@ use flightscope_core::{Cancelled, Channel, Flight, FlightLog, JobControl, parall
 use glam::{DVec3, Vec2, Vec3};
 
 use crate::camera::{Camera, Lens, Projection, Side, Silhouette, SilhouetteBuilder};
-use crate::detail::{Level, PIECE_VERTICES, Pieces, Vertex, hides_repeats};
+use crate::detail::{ISOLATED, Level, PIECE_VERTICES, Pieces, Vertex, hides_repeats};
 use crate::format::nice_step;
 use crate::tree::Tree;
 
@@ -53,6 +53,7 @@ pub struct Route {
     marks: Vec<Outline>,
     mark_count: usize,
     has_lines: bool,
+    has_lone_points: bool,
     is_sparse: bool,
     spacing: f32,
 }
@@ -121,9 +122,11 @@ impl Route {
             .iter()
             .map(|mark| mark[3].count_ones() as usize)
             .sum();
+        let has_lone_points = marks[0].vertices.iter().any(|mark| mark[3] & ISOLATED != 0);
         let marks = outlines(marks, &mut geometry.marks);
         let route = Self {
             has_lines: flight.gap_count() + 1 < flight.log().len(),
+            has_lone_points,
             is_sparse: flight.gap_count() > FEW_GAPS && flight.gap_count() * 2 > flight.log().len(),
             spacing: shape.typical_spacing(),
             shape: Arc::clone(&shape),
@@ -158,6 +161,11 @@ impl Route {
 
     pub fn has_lines(&self) -> bool {
         self.has_lines
+    }
+
+    /// Whether any sample has a gap on both sides.
+    pub fn has_lone_points(&self) -> bool {
+        self.has_lone_points
     }
 
     /// Whether more than half of the intervals are gaps, so that the route is mostly a cloud of
@@ -456,7 +464,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::detail::{FIRST_RECOVERED, ISOLATED, LAST_VALID, point_of};
+    use crate::detail::{FIRST_RECOVERED, LAST_VALID, point_of};
     use crate::tree::PIECE;
 
     const VIEWPORT: Vec2 = Vec2::new(900.0, 600.0);

@@ -6,7 +6,7 @@ use crate::app::{Action, Activity};
 use crate::format;
 use crate::recording::{Session, Source};
 use crate::theme;
-use crate::widgets::divider;
+use crate::widgets::{divider, row_width};
 
 pub fn show(
     ui: &mut Ui,
@@ -43,15 +43,30 @@ pub fn show(
         });
         divider(ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .button("Shortcuts")
-                .on_hover_text("Keyboard shortcuts  (F1)")
-                .clicked()
-            {
-                actions.push(Action::ToggleHelp);
-            }
+            let captions = match activity {
+                Some(_) => ["Cancel", "Shortcuts"].as_slice(),
+                None => &["Shortcuts"],
+            };
+            let size = [
+                row_width(ui, captions, theme::SPACE_2),
+                theme::CONTROL_HEIGHT,
+            ];
+            ui.allocate_ui_with_layout(size.into(), Layout::left_to_right(Align::Center), |ui| {
+                if activity.is_some()
+                    && ui.button("Cancel").on_hover_text("Cancel  (Esc)").clicked()
+                {
+                    actions.push(Action::Cancel);
+                }
+                let shortcuts = ui.button("Shortcuts");
+                if shortcuts
+                    .on_hover_text("Keyboard shortcuts  (F1)")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleHelp);
+                }
+            });
             if let Some(activity) = activity {
-                show_activity(ui, activity, actions);
+                show_activity(ui, activity);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 show_file(ui, session);
@@ -60,11 +75,7 @@ pub fn show(
     });
 }
 
-fn show_activity(ui: &mut Ui, activity: &Activity, actions: &mut Vec<Action>) {
-    divider(ui);
-    if ui.button("Cancel").on_hover_text("Cancel  (Esc)").clicked() {
-        actions.push(Action::Cancel);
-    }
+fn show_activity(ui: &mut Ui, activity: &Activity) {
     if let Some(share) = activity.share {
         let percent = format!("{:.0}%", share * 100.0);
         ui.allocate_ui_with_layout(

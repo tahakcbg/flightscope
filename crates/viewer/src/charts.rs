@@ -17,6 +17,8 @@ const AXIS_HEIGHT: f32 = 20.0;
 const CROWDED: usize = 24;
 const PLOT_GAP: f32 = 6.0;
 const DOT_SPACING: f32 = 7.0;
+/// Room for each bar of unconnected samples.
+pub const BAR_SPACING: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheKey {
@@ -58,6 +60,10 @@ pub struct Charts {
 }
 
 impl CachedTrace {
+    fn samples_per_bar(&self, area: Rect) -> usize {
+        (self.samples as f32 * BAR_SPACING / area.width().max(BAR_SPACING)).round() as usize
+    }
+
     fn measure(&mut self, session: &Session, plot: Plot) {
         let key = (session.generation, session.window);
         if self.range_key != Some(key) {
@@ -127,12 +133,11 @@ impl CachedTrace {
                 pos2(area.left() + middle * column, position(index).y)
             }))
         };
-        if matches!(self.detail, Detail::Range(_)) {
-            let mut alone = self
-                .trace
-                .runs()
-                .filter(|run| run.len() == 1)
-                .map(|run| run[0]);
+        let lone_runs = || self.trace.runs().filter(|run| run.len() == 1);
+        let few_alone = lone_runs().nth(CROWDED).is_none();
+        let has_bars = matches!(self.detail, Detail::Range(_)) && !few_alone;
+        if has_bars {
+            let mut alone = lone_runs().map(|run| run[0]);
             push_bars(&mut self.shapes, &columns_of(&mut alone), area.left());
         }
         for run in self.trace.runs() {
@@ -145,12 +150,12 @@ impl CachedTrace {
                     self.shapes.push(Shape::line(points.collect(), stroke));
                 }
             }
-            let is_barred = matches!(self.detail, Detail::Range(_));
-            if self.detail == Detail::Samples || (run.len() == 1 && !is_barred) {
-                let (radius, color) = if spacing >= DOT_SPACING {
+            let is_alone = run.len() == 1;
+            if self.detail == Detail::Samples || (is_alone && !has_bars) {
+                let (radius, color) = if spacing >= DOT_SPACING || (is_alone && few_alone) {
                     (2.5, theme::TEXT)
                 } else {
-                    (1.0, theme::ROUTE)
+                    (1.5, theme::ROUTE)
                 };
                 let dots = run.iter().filter(|&&index| is_shown(index));
                 self.shapes.extend(
@@ -178,10 +183,9 @@ fn spans(points: impl Iterator<Item = Pos2>) -> Vec<(f32, Rangef)> {
 /// Bars with space between them from the lowest to the highest of unconnected samples, so that they
 /// read neither as a line nor as an area.
 fn push_bars(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], left: f32) {
-    const SPACING: f32 = 4.0;
     let bars = spans(columns.iter().flat_map(|&(x, span)| {
-        let bar = ((x - left) / SPACING).floor() + 0.5;
-        [span.min, span.max].map(|y| pos2(left + bar * SPACING, y))
+        let bar = ((x - left) / BAR_SPACING).floor() + 0.5;
+        [span.min, span.max].map(|y| pos2(left + bar * BAR_SPACING, y))
     }));
     for (x, span) in bars {
         shapes.push(Shape::vline(x, span, Stroke::new(1.5, theme::ROUTE_AHEAD)));
@@ -466,7 +470,7 @@ pub fn draw_gap_bands(painter: &Painter, axis: &TimeAxis, area: Rect, bands: &[G
         let right = axis.x_of(band.right_ms).min(area.right());
         let rect = Rect::from_x_y_ranges(left..=right.max(left + 1.5), area.y_range());
         painter.rect_filled(rect, 0, theme::GAP.gamma_multiply(0.07));
-        if rect.width() > 4.0 && band.gaps == 1 {
+        if rect.width() > 4.0 && band.gaps == 1 && bands.len() <= CROWDED {
             theme::hatch(painter, rect, theme::GAP.gamma_multiply(0.32));
         }
         for x in [rect.left(), rect.right()] {
@@ -533,10 +537,14 @@ impl PlotFrame<'_> {
         );
         let note = match cached.detail {
             Detail::Line | Detail::Samples if session.recording.route.is_sparse() => {
-                "Points only, samples are not connected".to_owned()
+                "Points only, not connected".to_owned()
             }
             Detail::Line => String::new(),
             Detail::Samples => "Dots are samples, the line is estimated".to_owned(),
+            Detail::Range(_) if session.recording.route.is_sparse() => format!(
+                "Lowest to highest of {} unconnected samples per bar",
+                format::count(cached.samples_per_bar(area) as u64)
+            ),
             Detail::Range(samples) => format!(
                 "Lowest to highest of {} samples per pixel",
                 format::count(samples as u64)
@@ -600,7 +608,7 @@ fn draw_reading(
     };
     let value = sample.map(|sample| plot.value(&sample));
     let text = match (status, value) {
-        (Status::Estimated, Some(value)) => format!("~{}", format::signed(value, 2)),
+        (Status::Estimated, Some(value)) => format::estimated(&format::signed(value, 2)),
         (_, Some(value)) => format::signed(value, 2),
         (_, None) => status.label().to_owned(),
     };
@@ -700,8 +708,10 @@ fn draw_crosshair(
     theme::dashed_line(painter, left, point, Stroke::new(1.0, theme::TEXT_FAINT));
     painter.circle_filled(point, 5.0, theme::CANVAS);
     status.paint(painter, point, 3.5);
-    let approximately = if status == Status::Estimated { "~" } else { "" };
-    let text = format!("{approximately}{}", format::signed(value, 2));
+    let mut text = format::signed(value, 2);
+    if status == Status::Estimated {
+        text = format::estimated(&text);
+    }
     let galley = painter.layout_no_wrap(text, theme::label(), theme::TEXT);
     let half = galley.size().y * 0.5 + 2.0;
     let y = point.y.clamp(area.top() + half, area.bottom() - half);
@@ -727,9 +737,9 @@ pub fn hover_text(session: &Session, time_ms: i64) -> String {
             format::signed(sample.speed_mps, 2)
         ),
         Estimate::Interpolated(sample) => format!(
-            "{clock}  ~{} m  ~{} m/s",
-            format::signed(sample.altitude_m, 2),
-            format::signed(sample.speed_mps, 2)
+            "{clock}  {} m  {} m/s",
+            format::estimated(&format::signed(sample.altitude_m, 2)),
+            format::estimated(&format::signed(sample.speed_mps, 2))
         ),
         Estimate::Unknown => format!("{clock}  no data"),
     }

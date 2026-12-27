@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use eframe::egui::{
-    Align, Align2, Button, Color32, CursorIcon, Layout, Mesh, Painter, PointerButton, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextureId, Ui, UiBuilder, Vec2 as EguiVec2,
+    Align, Align2, Button, Color32, CursorIcon, Galley, Layout, Mesh, Painter, PointerButton, Pos2,
+    Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextureId, Ui, UiBuilder, Vec2 as EguiVec2,
     WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use flightscope_core::{Estimate, Reading, Sample};
@@ -10,7 +12,7 @@ use crate::app::Action;
 use crate::camera::{Projection, Side};
 use crate::charts::hover_text;
 use crate::format;
-use crate::labels::Labels;
+use crate::labels::{Labels, Segment, leader};
 use crate::recording::{CameraMove, Preset, Session};
 use crate::scene::{Coloring, PIXEL_ERROR};
 use crate::theme;
@@ -127,7 +129,7 @@ pub fn controls(
         "Top down",
         "Reset view",
     ];
-    let mut width = theme::SPACE_2 + row_width(ui, &captions[1..], theme::SPACE_1);
+    let mut width = theme::SPACE_3 + row_width(ui, &captions[1..], theme::SPACE_1);
     let has_caption = width + 60.0 < area.width();
     if has_caption {
         width += 50.0;
@@ -285,22 +287,39 @@ fn show_compass(ui: &Ui, rect: Rect, session: &Session, actions: &mut Vec<Action
         (side.direction(), letter, label, Preset::From(side))
     });
     let above = (Vec3::Z, "Up", "Look from above".to_owned(), Preset::TopDown);
+    let sides: Vec<_> = sides.chain([above]).collect();
+    let place =
+        |direction: Vec3| rect.center() + vec2(direction.dot(right), -direction.dot(up)) * arm;
+    let nearer: Vec<(f32, Pos2)> = sides
+        .iter()
+        .map(|side| (side.0.dot(back), place(side.0)))
+        .collect();
     let mut ends: Vec<_> = sides
-        .chain([above])
+        .into_iter()
         .map(|(direction, letter, label, preset)| {
             let radius: f32 = if letter.is_empty() { 4.0 } else { 10.0 };
-            let end = rect.center() + vec2(direction.dot(right), -direction.dot(up)) * arm;
+            let end = place(direction);
             let touch = Rect::from_center_size(end, EguiVec2::splat((radius * 2.0).max(14.0)));
+            let is_covered = nearer.iter().any(|&(depth, other)| {
+                depth > direction.dot(back) + 0.01 && other.distance(end) < 10.0
+            });
+            let (sense, cursor) = if is_covered {
+                (Sense::hover(), CursorIcon::Default)
+            } else {
+                (Sense::click(), CursorIcon::PointingHand)
+            };
             let response = ui
-                .interact(touch, ui.scope_id().with(&label), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
+                .interact(touch, ui.scope_id().with(&label), sense)
+                .on_hover_cursor(cursor);
             response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
             if response.clicked() {
                 actions.push(Action::Frame(preset));
             }
-            let is_active = response.hovered() || session.preset() == Some(preset);
+            let is_active = (response.hovered() && !is_covered) || session.preset() == Some(preset);
             let has_focus = response.has_focus();
-            response.on_hover_text(label);
+            if !is_covered {
+                response.on_hover_text(label);
+            }
             (
                 direction.dot(back),
                 letter,
@@ -338,26 +357,36 @@ fn show_compass(ui: &Ui, rect: Rect, session: &Session, actions: &mut Vec<Action
 
 impl Overlay<'_> {
     pub fn draw(mut self, picked: Option<usize>) {
-        self.caption();
+        let below_caption = self.caption().left_bottom() + vec2(0.0, theme::SPACE_2);
         self.scale_bar();
-        self.labels.spare(self.route_points());
+        // Labels depend on the camera alone, so that they stand still while the aircraft and the
+        // pointer move past them.
+        let (unknown, unknown_text) = self.unknown_position(below_caption);
+        self.labels.avoid(unknown);
+        self.labels.spare(self.route_lines());
         let ends = self.endpoints();
-        self.hovered(picked);
-        self.cursor();
         let gaps = self.gap_marks();
         self.axes();
+        let without_tags = self.labels.clone();
         for (point, text, color, prefers_right) in gaps.into_iter().chain(ends) {
             self.tag(point, &text, color, prefers_right);
         }
+        self.labels = without_tags;
+        self.cursor(unknown, unknown_text);
+        self.hovered(picked);
     }
 
     /// Enough of the route to tell where labels would hide it.
-    fn route_points(&self) -> Vec<Pos2> {
-        const POINTS: usize = 512;
+    fn route_lines(&self) -> Vec<Segment> {
+        const LINES: usize = 512;
         let route = &self.session.recording.route;
-        (0..route.len())
-            .step_by(route.len().div_ceil(POINTS).max(1))
-            .filter_map(|sample| self.sample_position(sample))
+        let points: Vec<Option<Pos2>> = (0..route.len())
+            .step_by(route.len().div_ceil(LINES).max(1))
+            .map(|sample| self.sample_position(sample))
+            .collect();
+        points
+            .windows(2)
+            .filter_map(|pair| Some([pair[0]?, pair[1]?]))
             .collect()
     }
 
@@ -508,11 +537,9 @@ impl Overlay<'_> {
             .layout_no_wrap(text.to_owned(), theme::label(), color);
         let size = galley.size() + vec2(10.0, 4.0);
         if let Some(place) = self.labels.beside(point, size, prefers_right) {
-            let nearest = place.clamp(point);
-            if nearest.distance(point) > 16.0 {
-                let from = point + (nearest - point).normalized() * 8.0;
+            if let Some(line) = leader(place, point) {
                 let stroke = Stroke::new(1.0, color.gamma_multiply(0.5));
-                self.painter.line_segment([from, nearest], stroke);
+                self.painter.line_segment(line, stroke);
             }
             theme::outlined(&self.painter, place.min + vec2(5.0, 2.0), &galley, color);
         }
@@ -561,14 +588,16 @@ impl Overlay<'_> {
             Reading::Gap { left } => Some(left),
             _ => None,
         };
-        let others = (0..flight.gap_count().min(MAX_GAP_LABELS + 1))
-            .filter_map(|ordinal| flight.gap(ordinal))
-            .map(|gap| gap.left)
-            .filter(|&left| flight.gap_count() <= MAX_GAP_LABELS && Some(left) != current);
+        let shown: Vec<usize> = if flight.gap_count() <= MAX_GAP_LABELS {
+            let gaps = (0..flight.gap_count()).filter_map(|ordinal| flight.gap(ordinal));
+            gaps.map(|gap| gap.left).collect()
+        } else {
+            current.into_iter().collect()
+        };
         let times = session.recording.log().times();
         let clock = |index: usize| format::clock(session.elapsed(times[index]));
         let mut tags = Vec::new();
-        for left in current.into_iter().chain(others) {
+        for left in shown {
             let (Some(last), Some(recovered)) =
                 (self.sample_position(left), self.sample_position(left + 1))
             else {
@@ -595,25 +624,26 @@ impl Overlay<'_> {
         tags
     }
 
-    fn cursor(&mut self) {
+    fn unknown_position(&self, corner: Pos2) -> (Rect, Arc<Galley>) {
+        let galley = self.painter.layout_no_wrap(
+            "Position unknown at the cursor".to_owned(),
+            theme::strong(),
+            theme::GAP,
+        );
+        (Rect::from_min_size(corner, galley.size()), galley)
+    }
+
+    fn cursor(&mut self, unknown: Rect, unknown_text: Arc<Galley>) {
         let session = self.session;
         let cursor = session.cursor_ms();
         match session.flight().estimate(cursor) {
             Estimate::Observed(sample) => self.aircraft(&sample, Status::Observed),
             Estimate::Interpolated(sample) => self.aircraft(&sample, Status::Estimated),
             Estimate::Unknown => {
-                let galley = self.painter.layout_no_wrap(
-                    "Position unknown at the cursor".to_owned(),
-                    theme::strong(),
-                    theme::GAP,
-                );
-                let middle = self.rect.center_bottom() - vec2(0.0, theme::SPACE_3);
-                let place = Align2::CENTER_BOTTOM.anchor_size(middle, galley.size());
-                self.labels.avoid(place);
                 let fill = theme::CANVAS.gamma_multiply(0.75);
                 self.painter
-                    .rect_filled(place.expand2(vec2(8.0, 4.0)), theme::RADIUS, fill);
-                self.painter.galley(place.min, galley, theme::GAP);
+                    .rect_filled(unknown.expand2(vec2(8.0, 4.0)), theme::RADIUS, fill);
+                self.painter.galley(unknown.min, unknown_text, theme::GAP);
             }
         }
     }
@@ -700,7 +730,13 @@ impl Overlay<'_> {
         if picked.is_some() {
             let text = hover_text(self.session, hover_ms);
             let is_left = center.x < self.rect.center().x;
-            self.tag(center, &text, theme::TEXT, is_left);
+            let galley = self
+                .painter
+                .layout_no_wrap(text, theme::label(), theme::TEXT);
+            let size = galley.size() + vec2(12.0, 4.0);
+            if let Some(place) = self.labels.beside(center, size, is_left) {
+                theme::pill(&self.painter, place.min, Align2::LEFT_TOP, galley);
+            }
         }
     }
 
@@ -739,7 +775,7 @@ impl Overlay<'_> {
         );
     }
 
-    fn caption(&mut self) {
+    fn caption(&mut self) -> Rect {
         let session = self.session;
         let floor = session.recording.route.floor();
         let datum = if floor.is_datum {
@@ -749,7 +785,10 @@ impl Overlay<'_> {
         };
         let mut text = format!("Grid {} at {datum}", format::length(self.grid_step));
         if session.recording.route.is_sparse() {
-            text.push_str("\nPoints only, samples are not connected");
+            text.push_str("\nPoints only, not connected");
+        } else if session.recording.route.has_lone_points() && session.coloring() == Coloring::Flown
+        {
+            text.push_str("\nSingle points always look flown");
         }
         let place = self.painter.text(
             self.rect.left_top() + vec2(theme::SPACE_4, theme::SPACE_3),
@@ -759,5 +798,6 @@ impl Overlay<'_> {
             theme::TEXT_FAINT,
         );
         self.labels.avoid(place);
+        place
     }
 }

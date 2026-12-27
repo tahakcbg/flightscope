@@ -235,11 +235,20 @@ fn paint_flight(painter: &Painter, rect: Rect, recording: &Recording) {
     }
     for gap in (0..recording.flight.gap_count()).filter_map(|ordinal| recording.flight.gap(ordinal))
     {
-        for sample in [gap.left, gap.left + 1] {
-            if let Some(center) = at(&lens, rect, route.position(sample)) {
-                painter.add(Shape::circle_filled(center, 4.5, theme::GAP));
-                painter.add(Shape::circle_filled(center, 2.5, theme::CANVAS));
-            }
+        let ends = [gap.left, gap.left + 1].map(|sample| at(&lens, rect, route.position(sample)));
+        let stroke = Stroke::new(1.5, theme::GAP);
+        if let Some(last) = ends[0] {
+            painter.circle(last, 4.0, theme::CANVAS, stroke);
+        }
+        if let Some(recovered) = ends[1] {
+            let corners = [
+                vec2(-5.0, 0.0),
+                vec2(0.0, -5.0),
+                vec2(5.0, 0.0),
+                vec2(0.0, 5.0),
+            ];
+            let corners = corners.map(|corner| recovered + corner).to_vec();
+            painter.add(Shape::convex_polygon(corners, theme::CANVAS, stroke));
         }
     }
 }

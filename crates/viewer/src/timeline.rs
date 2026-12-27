@@ -1,11 +1,11 @@
 use eframe::egui::{
-    Align2, ComboBox, FontId, Key, Margin, Painter, Rect, RichText, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    Align2, ComboBox, FontId, Key, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    WidgetInfo, accesskit::Role, pos2, vec2,
 };
-use flightscope_core::{GapBand, SPEEDS};
+use flightscope_core::{FlightLog, GapBand, SPEEDS};
 
 use crate::app::Action;
-use crate::charts::{draw_gap_bands, draw_selection, draw_time_labels, track_time};
+use crate::charts::{BAR_SPACING, draw_gap_bands, draw_selection, draw_time_labels, track_time};
 use crate::format;
 use crate::recording::Session;
 use crate::theme;
@@ -18,6 +18,8 @@ const TRACK_HEIGHT: f32 = 22.0;
 pub struct Timeline {
     key: Option<(u64, usize)>,
     bands: Vec<GapBand>,
+    /// Where samples stand between gaps that are too close together to draw apart.
+    scattered: Vec<i64>,
     /// The time being typed in place of the clock.
     typed: Option<String>,
 }
@@ -45,6 +47,7 @@ impl Timeline {
         let columns = (track.width() * ui.pixels_per_point()).round() as usize;
         if self.key != Some((session.generation, columns)) {
             GapBand::collect(session.flight(), session.full, columns, &mut self.bands);
+            self.scattered = scattered(session.recording.log(), &self.bands, &axis);
             self.key = Some((session.generation, columns));
         }
 
@@ -59,11 +62,17 @@ impl Timeline {
             let missing = axis.x_of(band.left_ms)..=axis.x_of(band.right_ms);
             let missing = Rect::from_x_y_ranges(missing, recorded.y_range());
             painter.rect_filled(missing, 0, theme::CANVAS);
-            if band.gaps > 1 {
-                draw_scattered(painter, missing, cursor);
-            }
         }
         draw_gap_bands(painter, &axis, track, &self.bands);
+        for &time_ms in &self.scattered {
+            let x = axis.x_of(time_ms);
+            let color = if x < cursor {
+                theme::ROUTE
+            } else {
+                theme::ROUTE_AHEAD
+            };
+            painter.vline(x, recorded.y_range(), Stroke::new(2.0, color));
+        }
         draw_selection(painter, session, &axis, track);
         if session.window != session.full {
             let shown = Rect::from_x_y_ranges(
@@ -191,21 +200,28 @@ impl Timeline {
     }
 }
 
-/// Samples with gaps between them that are too close together to tell apart.
-fn draw_scattered(painter: &Painter, rect: Rect, cursor: f32) {
-    const SPACING: f32 = 4.0;
-    let ticks = (rect.width() / SPACING).ceil() as usize;
-    for tick in 0..ticks {
-        let x = rect.left() + (tick as f32 + 0.5) * SPACING;
-        let color = if x < cursor {
-            theme::ROUTE
-        } else {
-            theme::ROUTE_AHEAD
-        };
-        if x < rect.right() {
-            painter.vline(x, rect.y_range(), Stroke::new(1.5, color));
+/// One time for every few points of a band that hold a sample, and one for every stretch between
+/// two bands that is too short to see.
+fn scattered(log: &FlightLog, bands: &[GapBand], axis: &TimeAxis) -> Vec<i64> {
+    let mut times = Vec::new();
+    for (index, band) in bands.iter().enumerate() {
+        if band.gaps > 1 {
+            let (left, right) = (axis.x_of(band.left_ms), axis.x_of(band.right_ms));
+            let slots = ((right - left) / BAR_SPACING).ceil() as usize;
+            let edge = |slot: usize| axis.time_at((left + slot as f32 * BAR_SPACING).min(right));
+            times.extend((0..slots).filter_map(|slot| {
+                let sample = log.count_before(edge(slot));
+                let is_filled = sample < log.count_before(edge(slot + 1));
+                is_filled.then(|| edge(slot).midpoint(edge(slot + 1)))
+            }));
+        }
+        if let Some(next) = bands.get(index + 1)
+            && axis.x_of(next.left_ms) - axis.x_of(band.right_ms) < 1.5
+        {
+            times.push(band.right_ms.midpoint(next.left_ms));
         }
     }
+    times
 }
 
 fn controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
@@ -289,5 +305,41 @@ fn interval_controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) 
         .clicked()
     {
         actions.push(Action::ShowAll);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use eframe::egui::Rangef;
+    use flightscope_core::{Flight, GapThreshold, HEADER, JobControl, import};
+
+    use super::*;
+    use crate::time_axis::full_window;
+
+    #[test]
+    fn only_places_with_samples_look_recorded() {
+        let mut csv = HEADER.join(",") + "\n";
+        let minutes = [0..60, 660..720];
+        for second in minutes.into_iter().flatten().chain([1_000, 1_300]) {
+            csv.push_str(&format!("{second}000,0,0,5,0\n"));
+        }
+        let log = import(csv.as_bytes(), &JobControl::default()).unwrap();
+        let axis = TimeAxis {
+            window: full_window(log.bounds().unwrap()),
+            range: Rangef::new(0.0, 900.0),
+        };
+        let flight = Flight::new(Arc::new(log), GapThreshold::default());
+        let mut bands = Vec::new();
+        GapBand::collect(&flight, axis.window, 900, &mut bands);
+        let times = scattered(flight.log(), &bands, &axis);
+        let is_near = |time_ms: i64| {
+            let second = time_ms / 1000;
+            second < 70 || (650..730).contains(&second) || second == 1_000
+        };
+        assert!(times.iter().all(|&time_ms| is_near(time_ms)), "{times:?}");
+        assert!(times.contains(&1_000_000));
+        assert!(times.len() > 10);
     }
 }
