@@ -374,8 +374,8 @@ impl Probe {
                     .app
                     .session()
                     .map_or(0, |session| session.recording.log().len());
-                if rows == 0 || self.app.notice().is_some() {
-                    fail(self.app.notice().unwrap_or("nothing was loaded"));
+                if rows == 0 || self.app.notices().next().is_some() {
+                    fail(self.app.notices().next().unwrap_or("nothing was loaded"));
                 }
                 self.loads.push(milliseconds(self.opened.elapsed()));
             }

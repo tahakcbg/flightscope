@@ -86,15 +86,50 @@ enum Dialog {
     Export(ExportRequest, Job<Option<PathBuf>>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Tone {
     Error,
     Info,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Topic {
+    Import,
+    Export,
+    RefusedExport,
+    Threshold,
+}
+
 struct Notice {
+    topic: Topic,
     tone: Tone,
     text: String,
+}
+
+/// The last outcome of every operation, errors first. Only a newer outcome of the same operation
+/// or the reader can remove one.
+#[derive(Default)]
+struct Notices(Vec<Notice>);
+
+impl Notices {
+    fn report(&mut self, topic: Topic, tone: Tone, text: impl Into<String>) {
+        self.clear(topic);
+        let text = text.into();
+        self.0.push(Notice { topic, tone, text });
+        self.0.sort_by_key(|notice| notice.tone);
+    }
+
+    fn clear(&mut self, topic: Topic) {
+        self.0.retain(|notice| notice.topic != topic);
+    }
+
+    fn dismiss_first(&mut self) -> bool {
+        let is_any = !self.0.is_empty();
+        if is_any {
+            self.0.remove(0);
+        }
+        is_any
+    }
 }
 
 pub struct FlightScope {
@@ -109,7 +144,7 @@ pub struct FlightScope {
     reindex: Latest<Result<Recording, Cancelled>>,
     export: Option<Job<Result<ExportSummary, ExportError>>>,
     dialog: Option<Dialog>,
-    notice: Option<Notice>,
+    notices: Notices,
     help_open: bool,
     charts: Charts,
     timeline: Timeline,
@@ -142,7 +177,7 @@ impl FlightScope {
             reindex: Latest::new("reindex"),
             export: None,
             dialog: None,
-            notice: None,
+            notices: Notices::default(),
             help_open: false,
             charts: Charts::default(),
             timeline: Timeline::default(),
@@ -155,8 +190,8 @@ impl FlightScope {
         self.session.as_ref()
     }
 
-    pub fn notice(&self) -> Option<&str> {
-        self.notice.as_ref().map(|notice| notice.text.as_str())
+    pub fn notices(&self) -> impl Iterator<Item = &str> {
+        self.notices.0.iter().map(|notice| notice.text.as_str())
     }
 
     pub fn is_busy(&self) -> bool {
@@ -190,14 +225,14 @@ impl FlightScope {
             .and_then(|path| fs::metadata(path).ok())
             .map(|metadata| metadata.len());
         let threshold = self.threshold;
-        self.notice = None;
+        self.notices.clear(Topic::Import);
         self.source = Source { label, total_bytes };
         let device = self.device.clone();
         let started = self.import.start(ctx, move |control| {
             Recording::load(path.as_deref(), threshold, device.as_ref(), control)
         });
         if let Err(error) = started {
-            self.report_error(format!("Cannot start the import: {error}."));
+            self.report_error(Topic::Import, format!("Cannot start the import: {error}."));
         }
     }
 
@@ -209,7 +244,8 @@ impl FlightScope {
 
     fn start_export(&mut self, ctx: &egui::Context, request: ExportRequest, path: PathBuf) {
         if self.export.is_some() {
-            self.report_error("Another export is still running. Try again when it ends.".into());
+            let text = "Another export is still running. Try again when it ends.";
+            self.report_error(Topic::RefusedExport, text);
             return;
         }
         let job = Job::spawn(ctx, "export", move |control| {
@@ -217,10 +253,13 @@ impl FlightScope {
         });
         match job {
             Ok(job) => {
-                self.notice = None;
+                self.notices.clear(Topic::Export);
+                self.notices.clear(Topic::RefusedExport);
                 self.export = Some(job);
             }
-            Err(error) => self.report_error(format!("Cannot start the export: {error}.")),
+            Err(error) => {
+                self.report_error(Topic::Export, format!("Cannot start the export: {error}."));
+            }
         }
     }
 
@@ -248,14 +287,12 @@ impl FlightScope {
             self.threshold = session.flight().threshold();
             self.threshold_draft = self.threshold.as_millis();
         }
-        self.report_error(format!("{reason} The gap threshold is unchanged."));
+        let text = format!("{reason} The gap threshold is unchanged.");
+        self.report_error(Topic::Threshold, text);
     }
 
-    fn report_error(&mut self, text: String) {
-        self.notice = Some(Notice {
-            tone: Tone::Error,
-            text,
-        });
+    fn report_error(&mut self, topic: Topic, text: impl Into<String>) {
+        self.notices.report(topic, Tone::Error, text);
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
@@ -266,11 +303,16 @@ impl FlightScope {
                 }
             }
             Ok(Progress::Finished(Ok(recording))) => self.adopt(ctx, recording),
-            Ok(Progress::Finished(Err(error))) => self.report_error(error.to_string()),
-            Ok(Progress::Crashed) => {
-                self.report_error("The import stopped unexpectedly. Open the file again.".into());
+            Ok(Progress::Finished(Err(error))) => {
+                self.report_error(Topic::Import, error.to_string());
             }
-            Err(error) => self.report_error(format!("Cannot start the import: {error}.")),
+            Ok(Progress::Crashed) => {
+                let text = "The import stopped unexpectedly. Open the file again.";
+                self.report_error(Topic::Import, text);
+            }
+            Err(error) => {
+                self.report_error(Topic::Import, format!("Cannot start the import: {error}."));
+            }
         }
         match self.reindex.poll(ctx) {
             Ok(Progress::Running | Progress::Finished(Err(Cancelled))) => {}
@@ -289,26 +331,20 @@ impl FlightScope {
             match job.poll() {
                 Progress::Running => self.export = Some(job),
                 Progress::Finished(Ok(summary)) => {
-                    self.notice = Some(Notice {
-                        tone: Tone::Info,
-                        text: format!(
-                            "Exported {} samples to {}",
-                            format::count(summary.rows as u64),
-                            summary.path.display()
-                        ),
-                    });
+                    let rows = format::count(summary.rows as u64);
+                    let text = format!("Exported {rows} samples to {}", summary.path.display());
+                    self.notices.report(Topic::Export, Tone::Info, text);
                 }
-                Progress::Finished(Err(ExportError::Cancelled)) => {
-                    self.notice = Some(Notice {
-                        tone: Tone::Info,
-                        text: ExportError::Cancelled.to_string(),
-                    });
+                Progress::Finished(Err(error)) => {
+                    let tone = match error {
+                        ExportError::Cancelled => Tone::Info,
+                        _ => Tone::Error,
+                    };
+                    self.notices.report(Topic::Export, tone, error.to_string());
                 }
-                Progress::Finished(Err(error)) => self.report_error(error.to_string()),
                 Progress::Crashed => {
-                    self.report_error(
-                        "The export stopped unexpectedly. No file was replaced.".into(),
-                    );
+                    let text = "The export stopped unexpectedly. No file was replaced.";
+                    self.report_error(Topic::Export, text);
                 }
             }
         }
@@ -319,7 +355,10 @@ impl FlightScope {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
-        let (Dialog::Open(job) | Dialog::Export(_, job)) = &dialog;
+        let (topic, job) = match &dialog {
+            Dialog::Open(job) => (Topic::Import, job),
+            Dialog::Export(_, job) => (Topic::Export, job),
+        };
         match job.poll() {
             Progress::Running => self.dialog = Some(dialog),
             Progress::Finished(Some(path)) => match dialog {
@@ -327,7 +366,7 @@ impl FlightScope {
                 Dialog::Export(request, _) => self.start_export(ctx, request, path),
             },
             Progress::Finished(None) => {}
-            Progress::Crashed => self.report_error("The file dialog closed unexpectedly.".into()),
+            Progress::Crashed => self.report_error(topic, "The file dialog closed unexpectedly."),
         }
     }
 
@@ -362,7 +401,10 @@ impl FlightScope {
         });
         match job {
             Ok(job) => self.dialog = Some(Dialog::Open(job)),
-            Err(error) => self.report_error(format!("Cannot show the file dialog: {error}.")),
+            Err(error) => {
+                let text = format!("Cannot show the file dialog: {error}.");
+                self.report_error(Topic::Import, text);
+            }
         }
     }
 
@@ -385,7 +427,10 @@ impl FlightScope {
         });
         match job {
             Ok(job) => self.dialog = Some(Dialog::Export(request, job)),
-            Err(error) => self.report_error(format!("Cannot show the file dialog: {error}.")),
+            Err(error) => {
+                let text = format!("Cannot show the file dialog: {error}.");
+                self.report_error(Topic::Export, text);
+            }
         }
     }
 
@@ -435,15 +480,13 @@ impl FlightScope {
         if self.help_open {
             self.help_open = false;
         } else if self.import.cancel() {
-            self.notice = Some(Notice {
-                tone: Tone::Info,
-                text: "Import cancelled.".to_owned(),
-            });
+            self.notices
+                .report(Topic::Import, Tone::Info, "Import cancelled");
         } else if let Some(export) = &self.export
             && !export.is_cancelled()
         {
             export.cancel();
-        } else if self.notice.take().is_none()
+        } else if !self.notices.dismiss_first()
             && let Some(session) = &mut self.session
         {
             session.selection = None;
@@ -480,32 +523,34 @@ impl FlightScope {
     }
 
     fn show_notice(&mut self, ui: &mut Ui) {
-        let Some(notice) = &self.notice else {
+        if self.notices.0.is_empty() {
             return;
-        };
-        let (title, color) = match notice.tone {
-            Tone::Error => ("Error", theme::ERROR),
-            Tone::Info => ("Done", theme::TEXT_SOFT),
-        };
-        let mut dismissed = false;
-        Panel::top("notice")
+        }
+        let mut dismissed = None;
+        Panel::top("notices")
             .frame(bar_frame().fill(theme::CONTROL))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).font(theme::strong()).color(color));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dismissed = ui
-                            .button("Dismiss")
-                            .on_hover_text("Dismiss  (Esc)")
-                            .clicked();
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(&notice.text).wrap());
+                for notice in &self.notices.0 {
+                    let (title, color) = match notice.tone {
+                        Tone::Error => ("Error", theme::ERROR),
+                        Tone::Info => ("Done", theme::TEXT_SOFT),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).font(theme::strong()).color(color));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let button = ui.button("Dismiss").on_hover_text("Dismiss  (Esc)");
+                            if button.clicked() {
+                                dismissed = Some(notice.topic);
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(&notice.text).wrap());
+                            });
                         });
                     });
-                });
+                }
             });
-        if dismissed {
-            self.notice = None;
+        if let Some(topic) = dismissed {
+            self.notices.clear(topic);
         }
     }
 

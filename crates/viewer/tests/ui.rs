@@ -142,6 +142,10 @@ fn time_position(app: &App, label: &str, time_ms: i64) -> Pos2 {
     pos2(rect.left() + rect.width() * share, rect.center().y)
 }
 
+fn notice(app: &App) -> Option<&str> {
+    app.state().notices().next()
+}
+
 const TIMELINE: &str = "Time cursor, seconds from start";
 
 fn write_log(folder: &Path, name: &str, rows: impl Iterator<Item = (i64, f64)>) -> PathBuf {
@@ -442,16 +446,11 @@ fn the_exported_interval_matches_the_selection() {
     let ctx = app.ctx.clone();
     app.state_mut().export_to(&ctx, path.clone());
     settle(&mut app);
-    assert!(
-        app.state()
-            .notice()
-            .unwrap()
-            .starts_with("Exported 42 samples")
-    );
+    assert!(notice(&app).unwrap().starts_with("Exported 42 samples"));
     let exported = open(&path, &JobControl::default()).unwrap();
     assert_eq!(exported.bounds(), Some((18_000, 27_000)));
     click(&mut app, "Dismiss");
-    assert_eq!(app.state().notice(), None);
+    assert_eq!(notice(&app), None);
 }
 
 #[test]
@@ -462,12 +461,7 @@ fn a_bad_file_leaves_the_open_recording_in_place() {
     let mut app = sample_app();
     perform(&mut app, Action::Seek(12_300));
     open_file(&mut app, &path);
-    assert!(
-        app.state()
-            .notice()
-            .unwrap()
-            .contains("Line 2 is truncated")
-    );
+    assert!(notice(&app).unwrap().contains("Line 2 is truncated"));
     assert_eq!(cursor(&app), 12_300);
     assert_eq!(session(&app).recording.name, "Sample flight");
 }
@@ -485,7 +479,7 @@ fn escape_cancels_an_import() {
     app.state_mut().open_path(&ctx, path);
     app.key_press(Key::Escape);
     app.run_steps(2);
-    assert_eq!(app.state().notice(), Some("Import cancelled."));
+    assert_eq!(notice(&app), Some("Import cancelled"));
     assert!(!app.state().is_busy());
     std::thread::sleep(Duration::from_millis(50));
     app.run_steps(5);
@@ -513,7 +507,7 @@ fn a_cancelled_export_reports_what_really_happened() {
         app.key_press(Key::Escape);
         app.step();
         settle(&mut app);
-        let notice = app.state().notice().unwrap().to_owned();
+        let notice = notice(&app).unwrap().to_owned();
         if target.exists() {
             assert!(notice.starts_with("Exported 200,000 samples"), "{notice}");
             let exported = open(&target, &JobControl::default()).unwrap();
@@ -540,8 +534,35 @@ fn escape_does_not_hide_the_result_of_a_finished_export() {
     app.key_press(Key::Escape);
     app.step();
     settle(&mut app);
-    let notice = app.state().notice().unwrap();
+    let notice = notice(&app).unwrap();
     assert!(notice.starts_with("Exported"), "{notice}");
+}
+
+#[test]
+fn an_error_stays_visible_beside_the_success_of_something_else() {
+    let folder = tempfile::tempdir().unwrap();
+    let broken = folder.path().join("broken.csv");
+    fs::write(&broken, format!("{HEADER}0,1,2,3\n")).unwrap();
+    let target = folder.path().join("part.csv");
+    let mut app = sample_app();
+    let ctx = app.ctx.clone();
+    app.state_mut().open_path(&ctx, broken);
+    app.state_mut().export_to(&ctx, target.clone());
+    while !target.exists() {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    app.step();
+    assert!(!app.state().is_busy());
+    let shown: Vec<&str> = app.state().notices().collect();
+    assert!(shown[0].contains("Line 2 is truncated"), "{shown:?}");
+    assert!(shown[1].starts_with("Exported 552 samples"), "{shown:?}");
+
+    app.key_press(Key::Escape);
+    app.run_steps(2);
+    let shown: Vec<&str> = app.state().notices().collect();
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].starts_with("Exported"));
 }
 
 #[test]
@@ -552,7 +573,7 @@ fn a_second_export_waits_for_the_first() {
     let ctx = app.ctx.clone();
     app.state_mut().export_to(&ctx, first.clone());
     app.state_mut().export_to(&ctx, second.clone());
-    let notice = app.state().notice().unwrap();
+    let notice = notice(&app).unwrap();
     assert!(notice.starts_with("Another export is still running"));
     settle(&mut app);
     assert!(first.exists() && !second.exists());
@@ -681,7 +702,7 @@ fn unusual_recordings_open_at_every_size() {
     let mut app = empty_app();
     for path in &logs {
         open_file(&mut app, path);
-        assert_eq!(app.state().notice(), None, "{}", path.display());
+        assert_eq!(notice(&app), None, "{}", path.display());
         for size in [vec2(1920.0, 1080.0), vec2(960.0, 640.0), vec2(240.0, 200.0)] {
             app.set_size(size);
             app.run_steps(2);
