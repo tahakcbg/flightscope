@@ -606,7 +606,7 @@ impl Overlay<'_> {
     fn direction(&self, point: DVec3, center: Pos2) -> Option<EguiVec2> {
         let session = self.session;
         let travel = session.flight().travel(session.cursor_ms())?;
-        let velocity = DVec3::new(travel.east_mps, travel.north_mps, travel.up_mps);
+        let velocity = DVec3::from(travel.direction()?);
         let camera = &session.camera;
         let pixel = camera.world_per_pixel(camera.distance(), session.viewport());
         let ahead = point + velocity.normalize_or_zero() * f64::from(pixel) * 20.0;

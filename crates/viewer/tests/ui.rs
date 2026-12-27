@@ -605,6 +605,25 @@ fn rapid_threshold_changes_settle_on_the_last_one() {
 }
 
 #[test]
+fn a_vertical_climb_has_a_rate_but_no_track() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("climb.csv");
+    let rows: String = (0..20)
+        .map(|i| format!("{},0,0,{},0\n", i * 100, f64::from(i) * 0.3))
+        .collect();
+    fs::write(
+        &path,
+        format!("time_ms,east_m,north_m,altitude_m,speed_mps\n{rows}"),
+    )
+    .unwrap();
+    let mut app = empty_app();
+    open_file(&mut app, &path);
+    perform(&mut app, Action::Seek(1_000));
+    app.get_by_label("Climb 3.00 m/s");
+    app.get_by_label("Track over ground — °");
+}
+
+#[test]
 fn a_superseded_import_never_appears() {
     let folder = tempfile::tempdir().unwrap();
     let slow = write_log(

@@ -123,9 +123,9 @@ impl Inspector {
             Field::new(label, &self.number(value), "m").show(ui);
         }
         let travel = flight.travel(cursor);
-        let track = travel.map_or_else(
+        let track = travel.and_then(|travel| travel.track_deg()).map_or_else(
             || "—".to_owned(),
-            |travel| format!("{:03.0}", travel.track_deg().round() % 360.0),
+            |track| format!("{:03.0}", track.round() % 360.0),
         );
         Field::new("Track over ground", &track, "°").show(ui);
         let climb = travel.map_or_else(

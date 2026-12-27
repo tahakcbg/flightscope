@@ -72,34 +72,49 @@ pub struct Travel {
     pub east_mps: f64,
     pub north_mps: f64,
     pub up_mps: f64,
+    has_track: bool,
+    has_direction: bool,
 }
 
 impl Travel {
     const SLOWEST_MPS: f64 = 0.3;
 
-    /// Degrees clockwise from north.
-    pub fn track_deg(&self) -> f64 {
-        self.east_mps
-            .atan2(self.north_mps)
-            .to_degrees()
-            .rem_euclid(360.0)
+    /// Degrees clockwise from north, unless it hardly moves over the ground or turns back.
+    pub fn track_deg(&self) -> Option<f64> {
+        let track = self.east_mps.atan2(self.north_mps).to_degrees();
+        self.has_track.then_some(track.rem_euclid(360.0))
+    }
+
+    /// East, north and up, unless it hardly moves or turns back.
+    pub fn direction(&self) -> Option<[f64; 3]> {
+        let velocity = [self.east_mps, self.north_mps, self.up_mps];
+        self.has_direction.then_some(velocity)
     }
 
     fn between(from: &Sample, to: &Sample) -> Self {
         let seconds = from.time_ms.abs_diff(to.time_ms) as f64 / 1000.0;
+        let east_mps = (to.east_m - from.east_m) / seconds;
+        let north_mps = (to.north_m - from.north_m) / seconds;
+        let up_mps = (to.altitude_m - from.altitude_m) / seconds;
+        let ground_mps = east_mps.hypot(north_mps);
         Self {
-            east_mps: (to.east_m - from.east_m) / seconds,
-            north_mps: (to.north_m - from.north_m) / seconds,
-            up_mps: (to.altitude_m - from.altitude_m) / seconds,
+            east_mps,
+            north_mps,
+            up_mps,
+            has_track: ground_mps >= Self::SLOWEST_MPS,
+            has_direction: ground_mps.hypot(up_mps) >= Self::SLOWEST_MPS,
         }
     }
 
-    fn is_certain(&self) -> bool {
-        self.east_mps.hypot(self.north_mps) >= Self::SLOWEST_MPS
-    }
-
-    fn agrees_with(&self, other: &Self) -> bool {
-        self.east_mps * other.east_mps + self.north_mps * other.north_mps > 0.0
+    /// The travel past a sample, given that before and after it.
+    fn past(self, before: &Self, after: &Self) -> Self {
+        let over_ground = before.east_mps * after.east_mps + before.north_mps * after.north_mps;
+        let in_space = over_ground + before.up_mps * after.up_mps;
+        Self {
+            has_track: self.has_track && over_ground > 0.0,
+            has_direction: self.has_direction && in_space > 0.0,
+            ..self
+        }
     }
 }
 
@@ -223,34 +238,28 @@ impl Flight {
         }
     }
 
-    /// The direction of travel at a time, unless the aircraft hardly moves over the ground, turns
-    /// back at that very sample, or has no connected neighbour to compare with.
+    /// The velocity at a time, from the samples on both sides that are connected to it.
     pub fn travel(&self, time_ms: i64) -> Option<Travel> {
         let sample = |index| self.log.sample(index);
-        let travel = match self.locate(time_ms) {
-            Reading::Between { left } => Travel::between(&sample(left), &sample(left + 1)),
+        match self.locate(time_ms) {
+            Reading::Between { left } => Some(Travel::between(&sample(left), &sample(left + 1))),
             Reading::Observed { index } => {
+                let at = sample(index);
                 let before = index.checked_sub(1).filter(|&left| self.is_connected(left));
-                let after = self.is_connected(index).then_some(index + 1);
-                if let (Some(before), Some(after)) = (before, after) {
-                    let [from, at, to] = [before, index, after].map(sample);
-                    if !Travel::between(&from, &at).agrees_with(&Travel::between(&at, &to)) {
-                        return None;
-                    }
+                let before = before.map(sample);
+                let after = self.is_connected(index).then(|| sample(index + 1));
+                match (before, after) {
+                    (Some(before), Some(after)) => Some(Travel::between(&before, &after).past(
+                        &Travel::between(&before, &at),
+                        &Travel::between(&at, &after),
+                    )),
+                    (Some(before), None) => Some(Travel::between(&before, &at)),
+                    (None, Some(after)) => Some(Travel::between(&at, &after)),
+                    (None, None) => None,
                 }
-                if before.is_none() && after.is_none() {
-                    return None;
-                }
-                Travel::between(
-                    &sample(before.unwrap_or(index)),
-                    &sample(after.unwrap_or(index)),
-                )
             }
-            Reading::Empty | Reading::BeforeStart | Reading::AfterEnd | Reading::Gap { .. } => {
-                return None;
-            }
-        };
-        travel.is_certain().then_some(travel)
+            Reading::Empty | Reading::BeforeStart | Reading::AfterEnd | Reading::Gap { .. } => None,
+        }
     }
 
     /// The interpolated value of one column strictly between two connected samples.

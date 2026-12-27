@@ -76,11 +76,28 @@ fn a_thousand_seeded_queries_match_the_linear_reader() {
 }
 
 #[test]
+fn a_vertical_climb_has_a_speed_and_a_direction_but_no_track() {
+    let climb = flight(
+        &format!("{HEADER}0,0,0,5,0\n1000,0,0,8,0\n2000,0,0,11,0\n3000,0,0,8,0\n"),
+        1_500,
+    );
+    for time_ms in [0, 500, 1_000] {
+        let travel = climb.travel(time_ms).unwrap();
+        assert_eq!(travel.up_mps, 3.0);
+        assert_eq!(travel.track_deg(), None);
+        assert_eq!(travel.direction(), Some([0.0, 0.0, 3.0]));
+    }
+    let top = climb.travel(2_000).unwrap();
+    assert_eq!((top.up_mps, top.direction()), (0.0, None));
+}
+
+#[test]
 fn travel_is_known_only_where_the_samples_agree_on_it() {
     let track = |csv: &str, time_ms| {
         flight(&format!("{HEADER}{csv}"), 500)
             .travel(time_ms)
-            .map(|travel| (travel.track_deg() * 10.0).round() / 10.0)
+            .and_then(|travel| travel.track_deg())
+            .map(|track| (track * 10.0).round() / 10.0)
     };
     let east_then_north = "0,0,0,5,1\n100,1,0,5,1\n200,2,0,5,1\n300,2,1,5,1\n";
     for (time_ms, expected) in [(0, 90.0), (50, 90.0), (100, 90.0), (250, 0.0), (300, 0.0)] {
