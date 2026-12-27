@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use eframe::egui::{self, vec2};
-use flightscope::recording::{CameraMove, Preset};
+use flightscope::recording::{CameraMove, Preset, Source};
 use flightscope::{Action, FlightScope};
 use flightscope_core::GapThreshold;
 
@@ -363,10 +363,8 @@ impl Probe {
             }
             Step::Open(path) => {
                 self.opened = Instant::now();
-                match path {
-                    Some(path) => self.app.open_path(ctx, path),
-                    None => self.app.open_sample(ctx),
-                }
+                self.app
+                    .open(ctx, path.map_or(Source::Sample, Source::File));
             }
             Step::Loaded if self.app.is_busy() => self.steps.push_front(Step::Loaded),
             Step::Loaded => {

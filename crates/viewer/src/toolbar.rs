@@ -1,27 +1,47 @@
-use eframe::egui::{Align, Button, Layout, ProgressBar, RichText, Ui};
+use eframe::egui::{
+    Align, Button, Label, Layout, ProgressBar, RichText, Ui, containers::menu::MenuButton,
+};
 
 use crate::app::{Action, Activity};
+use crate::format;
+use crate::recording::{Session, Source};
 use crate::theme;
+use crate::widgets::divider;
 
 pub fn show(
     ui: &mut Ui,
-    file: Option<&str>,
-    path: Option<&str>,
+    session: &Session,
     activity: Option<&Activity>,
     actions: &mut Vec<Action>,
 ) {
     ui.horizontal_centered(|ui| {
         ui.label(RichText::new("FlightScope").font(theme::strong()));
-        ui.add_space(theme::SPACE_2);
+        ui.add_space(theme::SPACE_1);
         let open = ui
             .button("Open…")
             .on_hover_text("Open a telemetry CSV  (Cmd/Ctrl O)");
         if open.clicked() {
             actions.push(Action::ChooseFile);
         }
-        if ui.button("Open sample").clicked() {
-            actions.push(Action::OpenSample);
-        }
+        MenuButton::new("Samples").ui(ui, |ui| {
+            for (source, about) in [
+                (Source::Demo, "synthetic, 5 minutes"),
+                (Source::Sample, "synthetic, 1 minute"),
+            ] {
+                let button = Button::new(source.name()).right_text(
+                    RichText::new(about)
+                        .font(theme::label())
+                        .color(theme::TEXT_FAINT),
+                );
+                if ui.add(button.min_size([300.0, 0.0].into())).clicked() {
+                    actions.push(match source {
+                        Source::Demo => Action::OpenDemo,
+                        _ => Action::OpenSample,
+                    });
+                }
+            }
+        });
+        divider(ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .button("Shortcuts")
@@ -31,83 +51,58 @@ pub fn show(
                 actions.push(Action::ToggleHelp);
             }
             if let Some(activity) = activity {
-                if ui.button("Cancel").on_hover_text("Cancel  (Esc)").clicked() {
-                    actions.push(Action::Cancel);
-                }
-                if let Some(share) = activity.share {
-                    ui.add(
-                        ProgressBar::new(share)
-                            .desired_width(120.0)
-                            .desired_height(6.0)
-                            .corner_radius(0)
-                            .fill(theme::ROUTE),
-                    );
-                    let percent = format!("{:>3.0}%", share * 100.0);
-                    ui.label(RichText::new(percent).font(theme::number()));
-                }
-                ui.add(
-                    eframe::egui::Label::new(
-                        RichText::new(&activity.label).color(theme::TEXT_SOFT),
-                    )
-                    .truncate(),
-                );
+                show_activity(ui, activity, actions);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if let Some(file) = file {
-                    ui.add_space(theme::SPACE_2);
-                    let label = ui.add(eframe::egui::Label::new(file).truncate());
-                    if let Some(path) = path {
-                        label.on_hover_text(path);
-                    }
-                }
+                show_file(ui, session);
             });
         });
     });
 }
 
-pub fn empty_state(ui: &mut Ui, loading: Option<&str>, actions: &mut Vec<Action>) {
-    let height = ui.available_height();
-    ui.vertical_centered(|ui| {
-        ui.add_space((height * 0.38).max(theme::SPACE_4));
-        if let Some(label) = loading {
-            ui.label(RichText::new(label).color(theme::TEXT_SOFT));
-            return;
-        }
-        ui.label(RichText::new("Open a flight log").font(theme::title()));
-        ui.add_space(theme::SPACE_2);
-        ui.label(
-            RichText::new(
-                "Drop a CSV file here, or choose one. The original file is never changed.",
-            )
-            .color(theme::TEXT_SOFT),
-        );
-        ui.add_space(theme::SPACE_4);
+fn show_activity(ui: &mut Ui, activity: &Activity, actions: &mut Vec<Action>) {
+    divider(ui);
+    if ui.button("Cancel").on_hover_text("Cancel  (Esc)").clicked() {
+        actions.push(Action::Cancel);
+    }
+    if let Some(share) = activity.share {
+        let percent = format!("{:.0}%", share * 100.0);
         ui.allocate_ui_with_layout(
-            eframe::egui::vec2(250.0, 32.0),
-            Layout::left_to_right(Align::Center),
+            [36.0, theme::ROW_HEIGHT].into(),
+            Layout::right_to_left(Align::Center),
             |ui| {
-                let size = [120.0, 30.0];
-                if ui.add_sized(size, Button::new("Choose file…")).clicked() {
-                    actions.push(Action::ChooseFile);
-                }
-                if ui
-                    .add_sized(size, Button::new("Use sample flight"))
-                    .clicked()
-                {
-                    actions.push(Action::OpenSample);
-                }
+                ui.set_min_width(36.0);
+                ui.label(percent);
             },
         );
-        ui.add_space(theme::SPACE_4);
-        ui.label(
-            RichText::new("Expected header")
-                .small()
-                .color(theme::TEXT_FAINT),
+        ui.add(
+            ProgressBar::new(share)
+                .desired_width(120.0)
+                .desired_height(4.0)
+                .corner_radius(0)
+                .fill(theme::ROUTE),
         );
-        ui.label(
-            RichText::new("time_ms,east_m,north_m,altitude_m,speed_mps")
-                .font(theme::small_number())
-                .color(theme::TEXT_SOFT),
-        );
-    });
+    }
+    let label = RichText::new(&activity.label).color(theme::TEXT_SOFT);
+    ui.add(Label::new(label).truncate());
+}
+
+fn show_file(ui: &mut Ui, session: &Session) {
+    let recording = &session.recording;
+    let mut about = format!(
+        "{} samples, {}",
+        format::count(recording.log().len() as u64),
+        format::duration(session.elapsed(session.last_ms))
+    );
+    if recording.source.is_synthetic() {
+        about.push_str(", synthetic");
+    }
+    let name = ui.add(Label::new(recording.source.name()).truncate());
+    if let Some(path) = recording.log().source() {
+        name.on_hover_text(path.display().to_string());
+    }
+    let about = RichText::new(about)
+        .font(theme::label())
+        .color(theme::TEXT_FAINT);
+    ui.add(Label::new(about).truncate());
 }

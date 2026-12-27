@@ -7,7 +7,7 @@ use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
 use flightscope::buffers::RouteBuffers;
 use flightscope::route::Route;
-use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
+use flightscope::scene::{Coloring, PIXEL_ERROR, SceneRenderer, SceneView};
 use flightscope_core::{Flight, GapThreshold, JobControl, import};
 use glam::Vec2;
 
@@ -67,6 +67,9 @@ fn replacing_recordings_does_not_accumulate_memory() {
             playhead: route.position(0),
             grid_step: 1.0,
             pixel_error: PIXEL_ERROR,
+            selection: None,
+            coloring: Coloring::Flown,
+            scale: [0.0, 1.0],
         };
         renderer.invalidate();
         renderer.show(&state, &route, &buffers, &view);

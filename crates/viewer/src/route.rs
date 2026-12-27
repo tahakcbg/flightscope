@@ -4,8 +4,8 @@ use std::sync::Arc;
 use flightscope_core::{Cancelled, Channel, Flight, FlightLog, JobControl, parallel};
 use glam::{DVec3, Vec2, Vec3};
 
-use crate::camera::{Camera, Lens, Projection, Silhouette, SilhouetteBuilder};
-use crate::detail::{Level, PIECE_VERTICES, Pieces, Vertex};
+use crate::camera::{Camera, Lens, Projection, Side, Silhouette, SilhouetteBuilder};
+use crate::detail::{Level, PIECE_VERTICES, Pieces, Vertex, hides_repeats};
 use crate::format::nice_step;
 use crate::tree::Tree;
 
@@ -14,6 +14,8 @@ const SCAN_ROWS: usize = 1 << 16;
 /// Multiplies the pixel error allowed for marks. Crowded ones merge into areas, so their edges may
 /// be further off than a line.
 const MARK_ERROR: f32 = 2.0;
+
+const FEW_GAPS: usize = 48;
 
 /// Vertices that the GPU skips faster than the CPU can tell whether they are visible.
 const SMALL_RUN: u32 = 1024;
@@ -40,6 +42,7 @@ struct Shape {
 #[derive(Debug)]
 struct Outline {
     error: f32,
+    hides_repeats: bool,
     starts: Vec<u32>,
 }
 
@@ -50,6 +53,8 @@ pub struct Route {
     marks: Vec<Outline>,
     mark_count: usize,
     has_lines: bool,
+    is_sparse: bool,
+    spacing: f32,
 }
 
 /// Vertices for the GPU, needed only until they are uploaded. The line at full detail is not
@@ -63,6 +68,8 @@ pub struct Geometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     Line,
+    /// The line with every lap, however many lie on top of each other.
+    Laps,
     Shadow,
     Marks,
 }
@@ -100,6 +107,7 @@ impl Route {
                 vertices.push(level.vertices);
                 Outline {
                     error: level.error,
+                    hides_repeats: hides_repeats(level.error, extent),
                     starts: level.starts,
                 }
             };
@@ -116,6 +124,8 @@ impl Route {
         let marks = outlines(marks, &mut geometry.marks);
         let route = Self {
             has_lines: flight.gap_count() + 1 < flight.log().len(),
+            is_sparse: flight.gap_count() > FEW_GAPS && flight.gap_count() * 2 > flight.log().len(),
+            spacing: shape.typical_spacing(),
             shape: Arc::clone(&shape),
             lines,
             marks,
@@ -150,6 +160,23 @@ impl Route {
         self.has_lines
     }
 
+    /// Whether more than half of the intervals are gaps, so that the route is mostly a cloud of
+    /// points. Never true for a few gaps.
+    pub fn is_sparse(&self) -> bool {
+        self.is_sparse
+    }
+
+    /// The usual distance between samples that follow each other.
+    pub fn spacing(&self) -> f32 {
+        self.spacing
+    }
+
+    /// The line in order of time, and how far off it may be.
+    pub fn trail(&self, flight: &Flight) -> (Vec<Vertex>, f32) {
+        let extent = self.shape.half_extent.length() * 2.0;
+        self.shape.pieces(flight).trail(extent)
+    }
+
     /// How many symbols the marks consist of. One sample can carry up to three.
     pub fn mark_count(&self) -> usize {
         self.mark_count
@@ -177,6 +204,15 @@ impl Route {
         Camera::top_down(&self.shape.above, radius, viewport)
     }
 
+    pub fn from_side(&self, side: Side, viewport: Vec2) -> Camera {
+        Camera::from_side(side, self.shape.half_extent, viewport)
+    }
+
+    /// The largest displacement that stays below one pixel wherever the route is.
+    pub fn hidden_error(&self, lens: &Lens) -> f32 {
+        lens.hidden_error(self.shape.tree.nearest_depth(lens), 1.0)
+    }
+
     pub fn local(&self, point: DVec3) -> Vec3 {
         (point - self.shape.origin).as_vec3()
     }
@@ -200,12 +236,18 @@ impl Route {
 
     fn detail_for(&self, layer: Layer, lens: &Lens, depth: f32, pixel_error: f32) -> usize {
         let allowed = match layer {
-            Layer::Line | Layer::Shadow => lens.hidden_error(depth, pixel_error),
+            Layer::Line | Layer::Laps | Layer::Shadow => lens.hidden_error(depth, pixel_error),
             Layer::Marks => lens.hidden_error(depth, pixel_error * MARK_ERROR),
         };
-        let coarsest = |levels: &[Outline]| levels.iter().rposition(|level| level.error <= allowed);
+        let coarsest = |levels: &[Outline]| {
+            levels.iter().rposition(|level| {
+                level.error <= allowed && !(layer == Layer::Laps && level.hides_repeats)
+            })
+        };
         match layer {
-            Layer::Line | Layer::Shadow => coarsest(&self.lines).map_or(0, |level| level + 1),
+            Layer::Line | Layer::Laps | Layer::Shadow => {
+                coarsest(&self.lines).map_or(0, |level| level + 1)
+            }
             Layer::Marks => coarsest(&self.marks).unwrap_or(0),
         }
     }
@@ -311,8 +353,10 @@ impl Shape {
         let tree = Tree::new(log.len(), half_extent, position, control)?;
 
         let reach = half_extent.length();
-        let mut slanted = SilhouetteBuilder::new(Projection::Perspective, reach);
-        let mut above = SilhouetteBuilder::new(Projection::Orthographic, reach);
+        let mut slanted =
+            SilhouetteBuilder::new(&Camera::preset(Projection::Perspective, reach), reach);
+        let mut above =
+            SilhouetteBuilder::new(&Camera::preset(Projection::Orthographic, reach), reach);
         let (low, high) = (floor.min - origin, floor.max - origin);
         for corner in [low, low.with_x(high.x), low.with_y(high.y), high] {
             slanted.add(corner.as_vec3());
@@ -322,7 +366,8 @@ impl Shape {
             ranges(),
             || (),
             |(), range: Range<usize>| {
-                let mut part = SilhouetteBuilder::new(Projection::Perspective, reach);
+                let mut part =
+                    SilhouetteBuilder::new(&Camera::preset(Projection::Perspective, reach), reach);
                 range.for_each(|sample| part.add(position(sample)));
                 part
             },
@@ -337,6 +382,17 @@ impl Shape {
             above: above.finish(),
             log,
         })
+    }
+
+    fn typical_spacing(&self) -> f32 {
+        const PROBES: usize = 255;
+        let last = self.log.len().saturating_sub(1);
+        let mut steps: Vec<f32> = (0..last)
+            .step_by((last / PROBES).max(1))
+            .map(|sample| self.position(sample).distance(self.position(sample + 1)))
+            .collect();
+        steps.sort_unstable_by(f32::total_cmp);
+        steps.get(steps.len() / 2).copied().unwrap_or(0.0)
     }
 
     fn position(&self, sample: usize) -> Vec3 {

@@ -47,6 +47,11 @@ fn tolerances(extent: f32) -> [f32; LEVELS] {
     std::array::from_fn(|level| extent * COARSEST / (1 << (LEVELS - 1 - level)) as f32)
 }
 
+/// Whether a level with this error leaves out repeated parts of the line.
+pub fn hides_repeats(error: f32, extent: f32) -> bool {
+    error >= tolerances(extent)[FIRST_COVERED]
+}
+
 /// A route cut into pieces. Those of one group are close together, so what hides what can be
 /// found out for every group on its own.
 #[derive(Clone, Copy)]
@@ -200,15 +205,34 @@ impl<P: Fn(usize) -> Vec3 + Sync> Pieces<'_, P> {
                 coarser.clone_from(corners);
                 simplify(&mut coarser, tolerance);
             }
-            let mut follows = false;
-            for corner in &coarser {
-                if corner.is_connected || follows {
-                    part.vertices.push(line_vertex(corner));
-                }
-                follows = corner.is_connected;
-            }
+            push_connected(&coarser, &mut part.vertices);
             part.end_piece();
         }
+    }
+
+    /// The simplified line in order of time with every lap, and how far off it may be.
+    pub fn trail(&self, extent: f32) -> (Vec<Vertex>, f32) {
+        const SAMPLES: usize = 1 << 14;
+        let error = tolerances(extent)[FIRST_COVERED];
+        let last = self.len().saturating_sub(1);
+        let parts = parallel::map(
+            (0..last).step_by(SAMPLES).collect(),
+            Vec::new,
+            |corners, start: usize| {
+                let end = last.min(start + SAMPLES);
+                corners.clear();
+                corners.extend((start..=end).map(|sample| Corner {
+                    point: (self.position)(sample),
+                    sample,
+                    is_connected: sample < end && self.flight.is_connected(sample),
+                }));
+                simplify(corners, error);
+                let mut vertices = Vec::new();
+                push_connected(corners, &mut vertices);
+                vertices
+            },
+        );
+        (parts.concat(), error)
     }
 
     /// Removes every stretch between two corners that stays within `COVER` times the error of
@@ -280,6 +304,16 @@ impl<P: Fn(usize) -> Vec3 + Sync> Pieces<'_, P> {
             }
             follows = leads;
         }
+    }
+}
+
+fn push_connected(corners: &[Corner], vertices: &mut Vec<Vertex>) {
+    let mut follows = false;
+    for corner in corners {
+        if corner.is_connected || follows {
+            vertices.push(line_vertex(corner));
+        }
+        follows = corner.is_connected;
     }
 }
 

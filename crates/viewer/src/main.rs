@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use eframe::egui;
 use flightscope::FlightScope;
+use flightscope::recording::Source;
 
 #[derive(Parser)]
 #[command(
@@ -17,6 +18,12 @@ struct Cli {
     #[arg(
         long,
         conflicts_with = "file",
+        help = "Open the built-in demonstration flight"
+    )]
+    demo: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["file", "demo"],
         help = "Open the built-in sample flight"
     )]
     sample: bool,
@@ -39,10 +46,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = FlightScope::new(cc);
-            if cli.sample {
-                app.open_sample(&cc.egui_ctx);
-            } else if let Some(path) = cli.file {
-                app.open_path(&cc.egui_ctx, path);
+            let source = match cli {
+                Cli { demo: true, .. } => Some(Source::Demo),
+                Cli { sample: true, .. } => Some(Source::Sample),
+                Cli { file, .. } => file.map(Source::File),
+            };
+            if let Some(source) = source {
+                app.open(&cc.egui_ctx, source);
             }
             Ok(Box::new(app))
         }),

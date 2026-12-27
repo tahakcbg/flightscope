@@ -17,6 +17,37 @@ pub enum Projection {
     Orthographic,
 }
 
+/// Where the viewer stands for a level view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    East,
+    North,
+    West,
+    South,
+}
+
+impl Side {
+    pub const ALL: [Self; 4] = [Self::East, Self::North, Self::West, Self::South];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::East => "east",
+            Self::North => "north",
+            Self::West => "west",
+            Self::South => "south",
+        }
+    }
+
+    pub const fn direction(self) -> Vec3 {
+        match self {
+            Self::East => Vec3::X,
+            Self::North => Vec3::Y,
+            Self::West => Vec3::NEG_X,
+            Self::South => Vec3::NEG_Y,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     target: Vec3,
@@ -47,8 +78,7 @@ impl SilhouetteBuilder {
     const EMPTY: Vec2 = Vec2::NEG_INFINITY;
 
     /// `reach` is a distance from the origin that no point exceeds.
-    pub fn new(projection: Projection, reach: f32) -> Self {
-        let camera = Camera::preset(projection, reach);
+    pub fn new(camera: &Camera, reach: f32) -> Self {
         Self {
             basis: camera.basis(),
             reach: reach.max(f32::MIN_POSITIVE),
@@ -129,7 +159,7 @@ pub struct Projected {
 }
 
 impl Camera {
-    fn preset(projection: Projection, scene_radius: f32) -> Self {
+    pub fn preset(projection: Projection, scene_radius: f32) -> Self {
         let (yaw, pitch) = match projection {
             Projection::Perspective => (DEFAULT_YAW, DEFAULT_PITCH),
             Projection::Orthographic => (-FRAC_PI_2, FRAC_PI_2),
@@ -152,6 +182,21 @@ impl Camera {
     /// The same, seen from straight above.
     pub fn top_down(silhouette: &Silhouette, scene_radius: f32, viewport: Vec2) -> Self {
         Self::preset(Projection::Orthographic, scene_radius).framing(silhouette, viewport)
+    }
+
+    /// A box around the origin seen level from one side.
+    pub fn from_side(side: Side, half_extent: Vec3, viewport: Vec2) -> Self {
+        let radius = half_extent.length();
+        let direction = side.direction();
+        let camera = Self {
+            yaw: direction.y.atan2(direction.x),
+            pitch: 0.0,
+            ..Self::preset(Projection::Orthographic, radius)
+        };
+        let mut silhouette = SilhouetteBuilder::new(&camera, radius);
+        silhouette.add(half_extent);
+        silhouette.add(-half_extent);
+        camera.framing(&silhouette.finish(), viewport)
     }
 
     fn framing(mut self, silhouette: &Silhouette, viewport: Vec2) -> Self {
@@ -199,6 +244,10 @@ impl Camera {
 
     pub fn right(&self) -> Vec3 {
         self.basis()[0]
+    }
+
+    pub fn up(&self) -> Vec3 {
+        self.basis()[1]
     }
 
     pub fn back(&self) -> Vec3 {
@@ -420,7 +469,7 @@ mod tests {
     }
 
     fn silhouette(projection: Projection, points: &[Vec3], reach: f32) -> Silhouette {
-        let mut builder = SilhouetteBuilder::new(projection, reach);
+        let mut builder = SilhouetteBuilder::new(&Camera::preset(projection, reach), reach);
         points.iter().for_each(|&point| builder.add(point));
         builder.finish()
     }
@@ -508,9 +557,9 @@ mod tests {
                 .collect();
             let reach = points.iter().map(|point| point.length()).fold(0.0, f32::max);
             for projection in [Projection::Perspective, Projection::Orthographic] {
-                let mut whole = SilhouetteBuilder::new(projection, reach);
+                let mut whole = SilhouetteBuilder::new(&Camera::preset(projection, reach), reach);
                 for part in points.chunks(points.len().div_ceil(parts)) {
-                    let mut builder = SilhouetteBuilder::new(projection, reach);
+                    let mut builder = SilhouetteBuilder::new(&Camera::preset(projection, reach), reach);
                     part.iter().for_each(|&point| builder.add(point));
                     whole.merge(&builder);
                 }
@@ -537,7 +586,8 @@ mod tests {
     fn a_route_along_the_line_of_sight_stays_in_front_of_the_camera() {
         let back = Camera::preset(Projection::Perspective, 50.0).back();
         let points: Vec<Vec3> = (-50..=50).map(|metre| back * metre as f32).collect();
-        let mut silhouette = SilhouetteBuilder::new(Projection::Perspective, 50.0);
+        let mut silhouette =
+            SilhouetteBuilder::new(&Camera::preset(Projection::Perspective, 50.0), 50.0);
         points.iter().for_each(|&point| silhouette.add(point));
         let camera = Camera::fitted(&silhouette.finish(), 50.0, VIEWPORT);
         assert!(

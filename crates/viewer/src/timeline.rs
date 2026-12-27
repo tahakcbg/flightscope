@@ -1,5 +1,6 @@
 use eframe::egui::{
-    Align, ComboBox, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Align2, ComboBox, FontId, Key, Layout, Margin, Rect, RichText, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use flightscope_core::{GapBand, SPEEDS};
 
@@ -9,7 +10,7 @@ use crate::format;
 use crate::recording::Session;
 use crate::theme;
 use crate::time_axis::TimeAxis;
-use crate::widgets::{Icon, icon_button, plot_area};
+use crate::widgets::{Icon, divider, icon_button, plot_area};
 
 const TRACK_HEIGHT: f32 = 22.0;
 
@@ -17,11 +18,13 @@ const TRACK_HEIGHT: f32 = 22.0;
 pub struct Timeline {
     key: Option<(u64, usize)>,
     bands: Vec<GapBand>,
+    /// The time being typed in place of the clock.
+    typed: Option<String>,
 }
 
 impl Timeline {
     pub fn show(&mut self, ui: &mut Ui, session: &mut Session, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| transport(ui, session, actions));
+        ui.horizontal(|ui| self.transport(ui, session, actions));
         ui.add_space(theme::SPACE_2);
         self.track(ui, session, actions);
     }
@@ -47,27 +50,29 @@ impl Timeline {
 
         let painter = ui.painter();
         painter.rect_filled(track, 0, theme::CANVAS);
+        let cursor = axis.x_of(session.cursor_ms());
+        let recorded = track.shrink2(vec2(0.0, 7.0));
+        let (flown, ahead) = recorded.split_left_right_at_x(cursor);
+        painter.rect_filled(flown, 0, theme::ROUTE);
+        painter.rect_filled(ahead, 0, theme::ROUTE_AHEAD);
+        for band in &self.bands {
+            let missing = axis.x_of(band.left_ms)..=axis.x_of(band.right_ms);
+            let missing = Rect::from_x_y_ranges(missing, recorded.y_range());
+            painter.rect_filled(missing, 0, theme::CANVAS);
+        }
+        draw_gap_bands(painter, &axis, track, &self.bands);
+        draw_selection(painter, session, &axis, track);
         if session.window != session.full {
             let shown = Rect::from_x_y_ranges(
                 axis.x_of(session.window.start_ms)..=axis.x_of(session.window.end_ms),
                 track.y_range(),
             );
-            painter.rect_filled(shown, 0, theme::CONTROL);
-            painter.rect_stroke(
-                shown,
-                0,
-                Stroke::new(1.0, theme::TEXT_FAINT),
-                StrokeKind::Inside,
-            );
+            let hidden = theme::CANVAS.gamma_multiply(0.6);
+            painter.rect_filled(track.with_max_x(shown.left()), 0, hidden);
+            painter.rect_filled(track.with_min_x(shown.right()), 0, hidden);
+            painter.rect_stroke(shown, 2, Stroke::new(1.5, theme::TEXT), StrokeKind::Outside);
         }
-        draw_selection(painter, session, &axis, track);
-        draw_gap_bands(painter, &axis, track, &self.bands);
-        painter.rect_stroke(
-            track,
-            0,
-            Stroke::new(1.0, theme::GRID_MAJOR),
-            StrokeKind::Outside,
-        );
+        painter.rect_stroke(track, 0, Stroke::new(1.0, theme::LINE), StrokeKind::Outside);
         let step = format::time_step(
             (session.full.span_ms() as f64 / f64::from((track.width() / 110.0).max(1.0))).ceil()
                 as u64,
@@ -87,21 +92,105 @@ impl Timeline {
         let x = axis.x_of(session.cursor_ms());
         let painter = ui.painter();
         painter.vline(x, track.y_range(), Stroke::new(1.5, theme::CURSOR));
-        let handle = Rect::from_center_size(pos2(x, track.center().y), vec2(7.0, TRACK_HEIGHT));
+        let handle = Rect::from_center_size(pos2(x, track.center().y), vec2(5.0, 28.0));
         painter.rect(
             handle,
-            theme::RADIUS,
+            2,
             theme::CURSOR,
-            Stroke::new(1.0, theme::CANVAS),
+            Stroke::new(1.5, theme::PANEL),
             StrokeKind::Outside,
         );
         if response.has_focus() {
             theme::focus_ring(painter, track.expand(3.0));
         }
     }
+
+    fn transport(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+        const INTERVAL_WIDTH: f32 = 268.0;
+        let from = ui.cursor().left();
+        controls(ui, session, actions);
+        divider(ui);
+        let space = ui.available_width() - INTERVAL_WIDTH;
+        self.clock(ui, session, space, actions);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.available_width() + 1.0 < INTERVAL_WIDTH && ui.cursor().right() - from < 900.0 {
+                return;
+            }
+            interval_controls(ui, session, actions);
+        });
+    }
+
+    /// The current time, which turns into a field to type another one.
+    fn clock(&mut self, ui: &mut Ui, session: &Session, space: f32, actions: &mut Vec<Action>) {
+        let clock = |time_ms| format::clock(session.elapsed(time_ms));
+        let now = clock(session.cursor_ms());
+        let end = clock(session.last_ms);
+        let width = |text: &str, font: FontId| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text.to_owned(), font, theme::TEXT);
+            galley.size().x
+        };
+        let widest = width(&end, theme::readout()) + 12.0;
+        let font = if widest <= space {
+            theme::readout()
+        } else {
+            theme::strong()
+        };
+        let size = vec2(width(&now, font.clone()) + 12.0, theme::CONTROL_HEIGHT);
+        let has_room = widest.max(size.x) + width(&end, theme::label()) + 24.0 <= space;
+
+        if let Some(text) = &mut self.typed {
+            let time = format::parse_clock(text)
+                .and_then(|elapsed| session.first_ms.checked_add_unsigned(elapsed))
+                .filter(|&time_ms| time_ms <= session.last_ms);
+            let color = if time.is_some() {
+                theme::TEXT
+            } else {
+                theme::ERROR
+            };
+            let field = TextEdit::singleline(text)
+                .font(theme::body())
+                .text_color(color)
+                .margin(Margin::symmetric(6, 5))
+                .desired_width(size.x.max(96.0) - 12.0);
+            let field = ui.add(field).on_hover_text("Seconds, 1:02.5 or 1d 2:03:04");
+            field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Go to time"));
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            if field.lost_focus() {
+                let entered = ui.input(|input| input.key_pressed(Key::Enter));
+                if let Some(time_ms) = time.filter(|_| entered) {
+                    actions.push(Action::Reveal(time_ms));
+                }
+                self.typed = None;
+            }
+        } else {
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Time {now}")));
+            if response.hovered() {
+                ui.painter()
+                    .rect_filled(rect, theme::RADIUS, theme::CONTROL);
+            }
+            if response.has_focus() {
+                theme::focus_ring(ui.painter(), rect);
+            }
+            let place = rect.left_center() + vec2(6.0, 0.0);
+            ui.painter()
+                .text(place, Align2::LEFT_CENTER, &now, font, theme::TEXT);
+            if response.on_hover_text("Click to type a time").clicked() {
+                self.typed = Some(String::new());
+            }
+        }
+        if has_room {
+            let end = RichText::new(format!("of {end}")).font(theme::label());
+            ui.label(end.color(theme::TEXT_FAINT));
+        }
+    }
 }
 
-fn transport(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+fn controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     let mut button = |ui: &mut Ui, icon, label, shortcut, action| {
         if icon_button(ui, icon, label, shortcut).clicked() {
             actions.push(action);
@@ -129,7 +218,7 @@ fn transport(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         Action::StepSample(1),
     );
     button(ui, Icon::End, "Go to end", "End", Action::GoToEnd);
-    ui.add_space(theme::SPACE_1);
+    divider(ui);
     ui.add_enabled_ui(session.flight().gap_count() > 0, |ui| {
         button(
             ui,
@@ -140,14 +229,14 @@ fn transport(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         );
         button(ui, Icon::NextGap, "Next gap", "G", Action::NextGap);
     });
-    ui.add_space(theme::SPACE_1);
+    divider(ui);
 
     let speed = session.playback.speed();
     ComboBox::from_id_salt("speed")
-        .selected_text(RichText::new(format::speed_factor(speed)).font(theme::number()))
+        .selected_text(RichText::new(format::speed_factor(speed)).font(theme::body()))
         .show_ui(ui, |ui| {
             for option in SPEEDS {
-                let text = RichText::new(format::speed_factor(option)).font(theme::number());
+                let text = RichText::new(format::speed_factor(option)).font(theme::body());
                 if ui.selectable_label(option == speed, text).clicked() {
                     actions.push(Action::SetSpeed(option));
                 }
@@ -155,38 +244,31 @@ fn transport(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         })
         .response
         .on_hover_text("Playback speed  ([ and ])");
-    ui.add_space(theme::SPACE_2);
+}
 
-    let clock = |time_ms| format::clock(session.elapsed(time_ms));
-    ui.label(RichText::new(clock(session.cursor_ms())).font(theme::readout()));
-    ui.label(
-        RichText::new(format!("/ {}", clock(session.last_ms)))
-            .font(theme::number())
-            .color(theme::TEXT_FAINT),
-    );
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.add_space(theme::SPACE_2);
-        let zoomed = session.window != session.full;
-        let show_all = ui.add_enabled(zoomed, eframe::egui::Button::new("Show all"));
-        if show_all
-            .on_hover_text("Show the whole recording in the plots  (F)")
-            .clicked()
-        {
-            actions.push(Action::ShowAll);
-        }
-        if ui
-            .button("Set end")
-            .on_hover_text("End the interval here  (O)")
-            .clicked()
-        {
-            actions.push(Action::MarkEnd);
-        }
-        if ui
-            .button("Set start")
-            .on_hover_text("Start the interval here  (I)")
-            .clicked()
-        {
-            actions.push(Action::MarkStart);
-        }
-    });
+fn interval_controls(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+    ui.add_space(theme::SPACE_2);
+    let zoomed = session.window != session.full;
+    let show_all = ui.add_enabled(zoomed, eframe::egui::Button::new("Show all"));
+    if show_all
+        .on_hover_text("Show the whole recording in the plots  (F)")
+        .clicked()
+    {
+        actions.push(Action::ShowAll);
+    }
+    divider(ui);
+    if ui
+        .button("Set end")
+        .on_hover_text("End the interval here  (O)")
+        .clicked()
+    {
+        actions.push(Action::MarkEnd);
+    }
+    if ui
+        .button("Set start")
+        .on_hover_text("Start the interval here  (I)")
+        .clicked()
+    {
+        actions.push(Action::MarkStart);
+    }
 }

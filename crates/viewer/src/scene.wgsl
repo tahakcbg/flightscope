@@ -10,6 +10,8 @@ struct Scene {
     grid_min: vec2f,
     grid_max: vec2f,
     grid_phase: vec2f,
+    dot_radius: f32,
+    casing_width: f32,
     playhead: vec3f,
     played: u32,
     background: vec4f,
@@ -19,11 +21,26 @@ struct Scene {
     grid_minor: vec4f,
     grid_major: vec4f,
     gap: vec4f,
+    casing: vec4f,
+    selected_from: Place,
+    selected_to: Place,
+    ramp: array<vec4f, 3>,
+    ramp_from: f32,
+    ramp_to: f32,
+    has_ramp: u32,
+    dot_opacity: f32,
+}
+
+/// A point on the route and the last sample at or before it.
+struct Place {
+    point: vec3f,
+    sample: u32,
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
 
 override FLATTEN: bool = false;
+override CASING: bool = false;
 
 const OUTSIDE = vec4f(0.0, 0.0, 2.0, 1.0);
 
@@ -36,19 +53,28 @@ struct LineVertex {
     @builtin(position) position: vec4f,
     @location(0) depth: f32,
     @location(1) along: f32,
-    @location(2) @interpolate(flat) played_until: f32,
+    @location(2) value: f32,
+    @location(3) @interpolate(flat) played_until: f32,
+    @location(4) @interpolate(flat) selected: vec2f,
 }
 
-fn played_share(start: vec3f, end: vec3f, first: u32, last: u32) -> f32 {
-    if scene.played >= last {
+/// Where a place lies between two vertices: below zero before them and above one after them.
+fn share_of(place: vec3f, sample: u32, start: vec3f, end: vec3f, first: u32, last: u32) -> f32 {
+    if sample >= last {
         return 2.0;
     }
     let along = end - start;
     let length_squared = dot(along, along);
-    if scene.played < first || length_squared == 0.0 {
+    if sample < first || length_squared == 0.0 {
         return -1.0;
     }
-    return clamp(dot(scene.playhead - start, along) / length_squared, 0.0, 1.0);
+    return clamp(dot(place - start, along) / length_squared, 0.0, 1.0);
+}
+
+fn ramp(value: f32) -> vec4f {
+    let share = clamp((value - scene.ramp_from) / (scene.ramp_to - scene.ramp_from), 0.0, 1.0);
+    let lower = mix(scene.ramp[0], scene.ramp[1], min(share * 2.0, 1.0));
+    return mix(lower, scene.ramp[2], max(share * 2.0 - 1.0, 0.0));
 }
 
 @vertex
@@ -58,6 +84,30 @@ fn line_vertex(
     @location(2) end: vec3f,
     @location(3) end_tag: u32,
     @builtin(vertex_index) corner: u32,
+) -> LineVertex {
+    return line(start, start_tag, end, end_tag, vec2f(start.z, end.z), corner);
+}
+
+@vertex
+fn speed_vertex(
+    @location(0) start: vec3f,
+    @location(1) start_tag: u32,
+    @location(2) end: vec3f,
+    @location(3) end_tag: u32,
+    @location(4) start_speed: f32,
+    @location(5) end_speed: f32,
+    @builtin(vertex_index) corner: u32,
+) -> LineVertex {
+    return line(start, start_tag, end, end_tag, vec2f(start_speed, end_speed), corner);
+}
+
+fn line(
+    start: vec3f,
+    start_tag: u32,
+    end: vec3f,
+    end_tag: u32,
+    values: vec2f,
+    corner: u32,
 ) -> LineVertex {
     var out: LineVertex;
     out.position = OUTSIDE;
@@ -97,15 +147,24 @@ fn line_vertex(
     let normal = vec2f(-direction.y, direction.x);
     let at_end = (corner & 1u) == 1u;
     let side = f32(corner >> 1u) * 2.0 - 1.0;
-    let half_width = scene.line_width * 0.5;
-    let along = select(-direction, direction, at_end) * half_width;
+    let half_width = select(scene.line_width, scene.casing_width, CASING) * 0.5;
+    let along = select(-direction, direction, at_end) * scene.line_width * 0.5;
     let offset = (normal * side * half_width + along) / half_viewport;
     var clip = select(clip_a, clip_b, at_end);
     out.depth = clip.w;
     clip = vec4f(clip.xy + offset * clip.w, clip.zw);
     out.position = clip;
     out.along = select(from_share, to_share, at_end);
-    out.played_until = played_share(start, end, start_tag >> 1u, end_tag >> 1u);
+    out.value = mix(values.x, values.y, out.along);
+    let first = start_tag >> 1u;
+    let last = end_tag >> 1u;
+    out.played_until = share_of(scene.playhead, scene.played, start, end, first, last);
+    let selected_from = scene.selected_from;
+    let selected_to = scene.selected_to;
+    out.selected = vec2f(
+        share_of(selected_from.point, selected_from.sample, start, end, first, last),
+        share_of(selected_to.point, selected_to.sample, start, end, first, last),
+    );
     return out;
 }
 
@@ -113,6 +172,15 @@ fn line_vertex(
 fn line_fragment(in: LineVertex) -> @location(0) vec4f {
     if FLATTEN {
         return faded(scene.shadow, in.depth);
+    }
+    if CASING {
+        if in.along < in.selected.x || in.along > in.selected.y {
+            discard;
+        }
+        return faded(scene.casing, in.depth);
+    }
+    if scene.has_ramp != 0u {
+        return ramp(in.value);
     }
     return faded(select(scene.route_ahead, scene.route, in.along < in.played_until), in.depth);
 }
@@ -161,10 +229,7 @@ struct MarkVertex {
     @builtin(position) position: vec4f,
     @location(0) offset: vec2f,
     @location(1) @interpolate(flat) kinds: u32,
-}
-
-fn dot_radius() -> f32 {
-    return scene.line_width * 1.25;
+    @location(2) @interpolate(flat) height: f32,
 }
 
 @vertex
@@ -175,12 +240,16 @@ fn mark_vertex(
 ) -> MarkVertex {
     var out: MarkVertex;
     out.kinds = kinds;
+    out.height = center.z;
+    if scene.mark_radius == 0.0 {
+        out.kinds &= ISOLATED;
+    }
     var radius = 0.0;
-    if (kinds & (LAST_VALID | FIRST_RECOVERED)) != 0u {
+    if (out.kinds & (LAST_VALID | FIRST_RECOVERED)) != 0u {
         radius = scene.mark_radius;
     }
     if (kinds & ISOLATED) != 0u {
-        radius = max(radius, dot_radius());
+        radius = max(radius, scene.dot_radius);
     }
     let side = vec2f(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0;
     out.offset = side * (radius + 1.0);
@@ -205,9 +274,10 @@ fn gap_edge(below: vec4f, distance: f32, softness: f32) -> vec4f {
 @fragment
 fn mark_fragment(in: MarkVertex) -> @location(0) vec4f {
     let round = length(in.offset);
-    let ring = round / scene.mark_radius;
-    let diamond = (abs(in.offset.x) + abs(in.offset.y)) * 0.92 / scene.mark_radius;
-    let spot = round / dot_radius();
+    let mark_radius = max(scene.mark_radius, 1.0);
+    let ring = round / mark_radius;
+    let diamond = (abs(in.offset.x) + abs(in.offset.y)) * 0.92 / mark_radius;
+    let spot = round / scene.dot_radius;
     let softness = fwidth(vec3f(ring, diamond, spot));
     var color = vec4f(0.0);
     if (in.kinds & LAST_VALID) != 0u {
@@ -217,7 +287,9 @@ fn mark_fragment(in: MarkVertex) -> @location(0) vec4f {
         color = gap_edge(color, diamond, softness.y);
     }
     if (in.kinds & ISOLATED) != 0u {
-        color = over(color, scene.route.rgb, 1.0 - smoothstep(1.0 - softness.z, 1.0, spot));
+        let spot_color = select(scene.route, ramp(in.height), scene.has_ramp == 1u);
+        let coverage = 1.0 - smoothstep(1.0 - softness.z, 1.0, spot);
+        color = over(color, spot_color.rgb, coverage * scene.dot_opacity);
     }
     if color.a <= 0.0 {
         discard;

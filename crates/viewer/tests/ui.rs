@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use flightscope::recording::{CameraMove, Preset, Session};
+use flightscope::camera::Side;
+use flightscope::recording::{CameraMove, Preset, Session, Source};
+use flightscope::scene::Coloring;
 use flightscope::{Action, FlightScope};
 use flightscope_core::{GapThreshold, JobControl, SAMPLE_FLIGHT, TimeWindow, open};
 
@@ -30,7 +32,7 @@ fn rendering_app() -> App {
         .wgpu()
         .build_eframe(|cc| FlightScope::new(cc));
     let ctx = app.ctx.clone();
-    app.state_mut().open_sample(&ctx);
+    app.state_mut().open(&ctx, Source::Sample);
     settle(&mut app);
     app
 }
@@ -68,16 +70,15 @@ fn settle(app: &mut App) {
 
 fn sample_app() -> App {
     let mut app = empty_app();
-    app.step();
-    app.get_by_label("Use sample flight").click();
-    app.run_steps(2);
+    let ctx = app.ctx.clone();
+    app.state_mut().open(&ctx, Source::Sample);
     settle(&mut app);
     app
 }
 
 fn open_file(app: &mut App, path: &Path) {
     let ctx = app.ctx.clone();
-    app.state_mut().open_path(&ctx, path.to_owned());
+    app.state_mut().open(&ctx, Source::File(path.to_owned()));
     settle(app);
 }
 
@@ -172,9 +173,9 @@ fn a_reviewer_finds_the_gap_and_the_first_recovered_sample() {
     drag(&mut app, target - vec2(200.0, 0.0), target, Modifiers::NONE);
     assert!((cursor(&app) - 22_500).abs() < 60, "{}", cursor(&app));
     app.get_by_label("Reading: No data");
-    app.get_by_label("Recorded at 00:20.000");
-    assert_eq!(app.get_all_by_label("Altitude — m").count(), 1);
-    assert_eq!(app.get_all_by_label("Altitude 58.0718 m").count(), 1);
+    app.get_by_label("Elapsed: 00:20.000 before, 00:25.000 after");
+    app.get_by_label_contains("Altitude: 58.07 m before,");
+    assert!(app.query_by_label_contains("Horizontal speed 0").is_none());
 
     click(&mut app, "First recovered");
     assert_eq!(cursor(&app), 25_000);
@@ -193,7 +194,7 @@ fn estimated_readings_are_labelled() {
     let mut app = sample_app();
     perform(&mut app, Action::Seek(35_050));
     app.get_by_label("Reading: Estimated");
-    app.get_by_label_contains("Linear estimate between samples at 00:35.000");
+    app.get_by_label_contains("Between lines ");
 }
 
 #[test]
@@ -463,7 +464,7 @@ fn a_bad_file_leaves_the_open_recording_in_place() {
     open_file(&mut app, &path);
     assert!(notice(&app).unwrap().contains("Line 2 is truncated"));
     assert_eq!(cursor(&app), 12_300);
-    assert_eq!(session(&app).recording.name, "Sample flight");
+    assert_eq!(session(&app).recording.source, Source::Sample);
 }
 
 #[test]
@@ -476,14 +477,14 @@ fn escape_cancels_an_import() {
     );
     let mut app = sample_app();
     let ctx = app.ctx.clone();
-    app.state_mut().open_path(&ctx, path);
+    app.state_mut().open(&ctx, Source::File(path));
     app.key_press(Key::Escape);
     app.run_steps(2);
     assert_eq!(notice(&app), Some("Import cancelled"));
     assert!(!app.state().is_busy());
     std::thread::sleep(Duration::from_millis(50));
     app.run_steps(5);
-    assert_eq!(session(&app).recording.name, "Sample flight");
+    assert_eq!(session(&app).recording.source, Source::Sample);
 }
 
 #[test]
@@ -546,7 +547,7 @@ fn an_error_stays_visible_beside_the_success_of_something_else() {
     let target = folder.path().join("part.csv");
     let mut app = sample_app();
     let ctx = app.ctx.clone();
-    app.state_mut().open_path(&ctx, broken);
+    app.state_mut().open(&ctx, Source::File(broken));
     app.state_mut().export_to(&ctx, target.clone());
     while !target.exists() {
         std::thread::yield_now();
@@ -614,12 +615,12 @@ fn a_superseded_import_never_appears() {
     let quick = write_log(folder.path(), "quick.csv", (0..10).map(|i| (i * 100, 1.0)));
     let mut app = sample_app();
     let ctx = app.ctx.clone();
-    app.state_mut().open_path(&ctx, slow);
+    app.state_mut().open(&ctx, Source::File(slow));
     app.step();
-    app.state_mut().open_path(&ctx, quick);
+    app.state_mut().open(&ctx, Source::File(quick));
     settle(&mut app);
     for _ in 0..50 {
-        assert_eq!(session(&app).recording.name, "quick.csv");
+        assert_eq!(session(&app).recording.source.name(), "quick.csv");
         app.step();
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -630,7 +631,7 @@ fn replacing_a_recording_releases_the_previous_one() {
     let mut app = sample_app();
     let previous = Arc::downgrade(&session(&app).recording);
     let ctx = app.ctx.clone();
-    app.state_mut().open_sample(&ctx);
+    app.state_mut().open(&ctx, Source::Sample);
     settle(&mut app);
     assert!(previous.upgrade().is_none());
 }
@@ -895,4 +896,210 @@ fn gap_labels_keep_clear_of_the_grid_caption() {
     for label in ["Recovered ", "Last valid "] {
         assert!(!text_area(label).intersects(caption), "{label}");
     }
+}
+
+#[test]
+fn a_typed_time_moves_the_cursor() {
+    let mut app = sample_app();
+    let mut type_time = |from: &str, text: &str, key| {
+        click(&mut app, from);
+        app.get_by_label("Go to time").type_text(text);
+        app.run_steps(2);
+        app.key_press(key);
+        app.run_steps(4);
+        cursor(&app)
+    };
+    assert_eq!(type_time("Time 00:00.000", "0:42.5", Key::Enter), 42_500);
+    assert_eq!(type_time("Time 00:42.500", "61", Key::Enter), 42_500);
+    assert_eq!(type_time("Time 00:42.500", "7", Key::Escape), 42_500);
+    assert_eq!(type_time("Time 00:42.500", "7", Key::Enter), 7_000);
+}
+
+#[test]
+fn events_can_be_narrowed_to_one_kind() {
+    let mut app = sample_app();
+    click(&mut app, "Duplicates 1");
+    assert!(app.query_by_label("Gap at 00:20.000, 5.000 s").is_none());
+    app.get_by_label("Duplicate at 00:10.000, line 103 repeats line 102");
+    click(&mut app, "All 3");
+    app.get_by_label("Gap at 00:20.000, 5.000 s");
+}
+
+#[test]
+fn sections_fold_away() {
+    let mut app = sample_app();
+    app.get_by_label("Rows read 553");
+    click(&mut app, "Recording");
+    assert!(app.query_by_label("Rows read 553").is_none());
+    click(&mut app, "Recording");
+    app.get_by_label("Rows read 553");
+}
+
+#[test]
+fn full_precision_shows_every_recorded_digit() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Seek(20_000));
+    app.get_by_label("Altitude 58.07 m");
+    click(&mut app, "Full precision");
+    let altitude = session(&app).recording.log().sample(200).altitude_m;
+    app.get_by_label(&format!("Altitude {altitude} m"));
+}
+
+#[test]
+fn the_compass_looks_from_every_side() {
+    let mut app = sample_app();
+    for side in Side::ALL {
+        click(&mut app, &format!("Look from the {}", side.name()));
+        assert_eq!(session(&app).preset(), Some(Preset::From(side)));
+        let seen_from = session(&app).camera.back();
+        assert!(seen_from.dot(side.direction()) > 0.999, "{side:?}");
+        app.set_size(vec2(1000.0, 700.0));
+        app.run_steps(2);
+        let (view, route) = (session(&app).viewport(), &session(&app).recording.route);
+        for sample in 0..route.len() {
+            let place = session(&app).camera.project(route.position(sample), view);
+            let place = place.unwrap().position;
+            assert!(place.cmpge(glam::Vec2::ZERO).all() && place.cmple(view).all());
+        }
+        app.set_size(vec2(1440.0, 900.0));
+        app.run_steps(2);
+    }
+    click(&mut app, "Look from above");
+    assert_eq!(session(&app).preset(), Some(Preset::TopDown));
+    click(&mut app, "Reset view");
+    assert_eq!(session(&app).preset(), Some(Preset::Overview));
+}
+
+#[test]
+fn a_slow_recorder_gets_a_wider_threshold_only_on_request() {
+    let folder = tempfile::tempdir().unwrap();
+    let rows = (0..200).map(|i| (i * 1_000, 5.0));
+    let path = write_log(folder.path(), "slow.csv", rows);
+    let mut app = empty_app();
+    open_file(&mut app, &path);
+    app.get_by_label_contains("Samples are 1.000 s apart");
+    assert_eq!(session(&app).flight().gap_count(), 199);
+    click(&mut app, "Keep 500 ms");
+    assert!(app.query_by_label("Use 2,500 ms").is_none());
+    assert_eq!(session(&app).flight().gap_count(), 199);
+
+    let mut app = empty_app();
+    open_file(&mut app, &path);
+    click(&mut app, "Use 2,500 ms");
+    settle(&mut app);
+    assert_eq!(session(&app).flight().gap_count(), 0);
+    assert!(app.query_by_label("Keep 500 ms").is_none());
+}
+
+#[test]
+fn an_end_of_the_interval_can_be_dragged() {
+    let mut app = sample_app();
+    perform(&mut app, Action::Select(10_000, 30_000));
+    let end = time_position(&app, TIMELINE, 30_000);
+    let target = time_position(&app, TIMELINE, 45_000);
+    drag(&mut app, end, target, Modifiers::NONE);
+    let (start, end) = session(&app).selection.unwrap();
+    assert_eq!(start, 10_000);
+    assert!((end - 45_000).abs() < 100, "{end}");
+    assert_eq!(cursor(&app), 0);
+}
+
+#[test]
+fn nothing_overlaps_in_a_long_recording_at_the_smallest_size() {
+    let folder = tempfile::tempdir().unwrap();
+    let hour = 3_600_000;
+    let rows = (0..400).map(|i| (i * hour, i as f64 % 30.0));
+    let path = write_log(folder.path(), "days.csv", rows);
+    let mut app = empty_app();
+    app.set_size(vec2(960.0, 640.0));
+    open_file(&mut app, &path);
+    perform(&mut app, Action::Seek(399 * hour - hour / 2));
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+    let controls: Vec<(&str, Rect)> = [
+        "Go to start",
+        "Play",
+        "Next gap",
+        "Time 16d 14:30:00.000",
+        "Set start",
+        "Set end",
+    ]
+    .map(|label| (label, area(&app, label)))
+    .into();
+    for (index, (label, rect)) in controls.iter().enumerate() {
+        assert!(window.contains_rect(*rect), "{label} at {rect}");
+        for (other, taken) in &controls[..index] {
+            assert!(!taken.intersects(*rect), "{label} covers {other}");
+        }
+    }
+
+    let texts: Vec<(String, Rect)> = app
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => {
+                let seen = text.visual_bounding_rect().intersect(clipped.clip_rect);
+                (seen.is_positive() && seen.left() > 660.0)
+                    .then(|| (text.galley.text().to_owned(), seen))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(texts.len() > 10);
+    for (index, (text, rect)) in texts.iter().enumerate() {
+        for (other, taken) in &texts[..index] {
+            let shared = taken.intersect(*rect);
+            let covers = shared.width() > 1.0 && shared.height() > 3.0;
+            assert!(!covers, "{text:?} at {rect} covers {other:?} at {taken}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn an_interval_stands_out_in_the_view_and_ends_where_it_ends() {
+    let mut app = rendering_app();
+    let casing = |[red, green, blue]: [u8; 3]| {
+        red.abs_diff(98) < 12 && green.abs_diff(109) < 12 && blue.abs_diff(117) < 12
+    };
+    let before = count_in_view(&mut app, casing);
+    perform(&mut app, Action::Select(30_000, 40_000));
+    let short = count_in_view(&mut app, casing);
+    perform(&mut app, Action::Select(30_000, 50_000));
+    let long = count_in_view(&mut app, casing);
+    assert!(short > before + 150, "{before} then {short}");
+    assert!(
+        long - before > (short - before) * 3 / 2,
+        "{short} then {long}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn colours_follow_the_recorded_values() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("ramp.csv");
+    let mut csv = HEADER.to_owned();
+    for i in 0..400 {
+        writeln!(csv, "{},{i},0,{},{}", i * 100, i / 40, i).unwrap();
+    }
+    fs::write(&path, csv).unwrap();
+    let mut app = rendering_app();
+    open_file(&mut app, &path);
+    perform(&mut app, Action::Frame(Preset::TopDown));
+    perform(&mut app, Action::Color(Coloring::Speed));
+    let view = area(&app, "3D trajectory");
+    let image = app.render().unwrap();
+    let brightness = |sample: usize| {
+        let point = session(&app).recording.route.position(sample);
+        let projected = session(&app)
+            .camera
+            .project(point, session(&app).viewport())
+            .unwrap();
+        let at = view.min + vec2(projected.position.x, projected.position.y);
+        let pixel = image.get_pixel(at.x as u32, at.y as u32);
+        u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])
+    };
+    let measured = [60, 130, 200, 270, 340].map(brightness);
+    assert!(measured.is_sorted_by(|a, b| a + 20 < *b), "{measured:?}");
 }

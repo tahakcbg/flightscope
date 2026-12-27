@@ -9,9 +9,9 @@ use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
 use flightscope::buffers::RouteBuffers;
 use flightscope::camera::Camera;
-use flightscope::recording::Recording;
+use flightscope::recording::{Recording, Source};
 use flightscope::route::{Layer, Route};
-use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
+use flightscope::scene::{Coloring, PIXEL_ERROR, SceneRenderer, SceneView};
 use flightscope_core::log::HEADER;
 use flightscope_core::{ExportError, GapThreshold, ImportError, JobControl, export_interval};
 use glam::{Vec2, Vec3};
@@ -123,7 +123,7 @@ fn main() -> Outcome<()> {
 
     let control = JobControl::default();
     let threshold = GapThreshold::default();
-    let load = |gpu| Recording::load(Some(&cli.file), threshold, gpu, &control);
+    let load = |gpu| Recording::load(Source::File(cli.file.clone()), threshold, gpu, &control);
     let recording = load(Some(&state.device))?;
     report.times("load_without_gpu", try_repeat(cli.repeats, || load(None))?);
     let wait = || state.device.poll(wgpu::PollType::wait_indefinitely());
@@ -133,7 +133,12 @@ fn main() -> Outcome<()> {
         Ok::<_, Failure>(loaded)
     })?;
     let stopped = stops(median(&loads), |control| {
-        match Recording::load(Some(&cli.file), threshold, Some(&state.device), control) {
+        match Recording::load(
+            Source::File(cli.file.clone()),
+            threshold,
+            Some(&state.device),
+            control,
+        ) {
             Err(ImportError::Cancelled) => Ok(true),
             result => Ok(result.map(|_| false)?),
         }
@@ -245,7 +250,7 @@ fn main() -> Outcome<()> {
     let header = tempfile::NamedTempFile::new()?;
     std::fs::write(&header, HEADER.join(","))?;
     let empty = Recording::load(
-        Some(header.path()),
+        Source::File(header.path().to_owned()),
         threshold,
         Some(&state.device),
         &control,
@@ -300,6 +305,9 @@ impl Bench<'_> {
                 },
                 grid_step: 20.0,
                 pixel_error,
+                selection: None,
+                coloring: Coloring::Flown,
+                scale: [0.0, 1.0],
             };
             let (device, queue) = (&self.state.device, &self.state.queue);
             let started = Instant::now();

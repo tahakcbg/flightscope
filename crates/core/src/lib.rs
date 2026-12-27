@@ -15,7 +15,7 @@ pub use control::{Cancelled, JobControl};
 pub use export::{ExportError, ExportSummary, export_interval};
 pub use flight::{Estimate, Flight, Gap, GapThreshold, Reading, Travel};
 pub use import::{ImportError, import, open};
-pub use log::{Channel, FlightLog, ImportReport, Sample, TimeAnomaly, TimeAnomalyKind};
+pub use log::{Channel, FlightLog, HEADER, ImportReport, Sample, TimeAnomaly, TimeAnomalyKind};
 pub use playback::{Playback, SPEEDS};
 pub use reduce::{GapBand, Pyramid, TimeWindow, Trace, visible_range};
 

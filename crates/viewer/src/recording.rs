@@ -1,24 +1,64 @@
-use std::path::Path;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::wgpu;
 use flightscope_core::{
-    Cancelled, Channel, Estimate, Flight, FlightLog, GapThreshold, ImportError, JobControl,
-    Playback, Pyramid, SAMPLE_FLIGHT, TimeWindow, import, open,
+    Cancelled, Channel, DEMO_FLIGHT, Estimate, Flight, FlightLog, GapThreshold, ImportError,
+    JobControl, Playback, Pyramid, SAMPLE_FLIGHT, Sample, TimeWindow, import, open, visible_range,
 };
 
-use glam::{DVec3, Vec2, Vec3};
+use glam::{DVec3, Vec2};
 
 use crate::buffers::{OutOfMemory, RouteBuffers, UploadError};
-use crate::camera::Camera;
+use crate::camera::{Camera, Side};
 use crate::route::{Geometry, Route};
+use crate::scene::{Coloring, Place};
 use crate::time_axis::full_window;
 
-pub const SAMPLE_NAME: &str = "Sample flight";
+/// Where a recording comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Demo,
+    Sample,
+    File(PathBuf),
+}
+
+impl Source {
+    pub fn name(&self) -> String {
+        match self {
+            Self::Demo => "Demo flight".to_owned(),
+            Self::Sample => "Sample flight".to_owned(),
+            Self::File(path) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                name.to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    pub fn is_synthetic(&self) -> bool {
+        !matches!(self, Self::File(_))
+    }
+
+    pub fn total_bytes(&self) -> Option<u64> {
+        match self {
+            Self::File(path) => fs::metadata(path).ok().map(|metadata| metadata.len()),
+            Self::Demo | Self::Sample => None,
+        }
+    }
+
+    fn read(&self, control: &JobControl) -> Result<FlightLog, ImportError> {
+        match self {
+            Self::Demo => import(DEMO_FLIGHT, control),
+            Self::Sample => import(SAMPLE_FLIGHT, control),
+            Self::File(path) => open(path, control),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Recording {
-    pub name: String,
+    pub source: Source,
     pub flight: Flight,
     pub route: Route,
     /// Nothing if there is no GPU to draw with.
@@ -29,23 +69,17 @@ pub struct Recording {
 
 impl Recording {
     pub fn load(
-        path: Option<&Path>,
+        source: Source,
         threshold: GapThreshold,
         device: Option<&wgpu::Device>,
         control: &JobControl,
     ) -> Result<Self, ImportError> {
-        let (log, name) = match path {
-            Some(path) => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                (open(path, control)?, name.to_string_lossy().into_owned())
-            }
-            None => (import(SAMPLE_FLIGHT, control)?, SAMPLE_NAME.to_owned()),
-        };
-        Ok(Self::new(name, log, threshold, device, control)?)
+        let log = source.read(control)?;
+        Ok(Self::new(source, log, threshold, device, control)?)
     }
 
     fn new(
-        name: String,
+        source: Source,
         log: FlightLog,
         threshold: GapThreshold,
         device: Option<&wgpu::Device>,
@@ -58,7 +92,7 @@ impl Recording {
         control.checkpoint()?;
         let (route, geometry) = Route::new(&flight, control)?;
         Ok(Self {
-            name,
+            source,
             buffers: upload(device, &flight, &route, &geometry, control)?,
             route,
             flight,
@@ -77,7 +111,7 @@ impl Recording {
         control.checkpoint()?;
         let (route, geometry) = self.route.with_gaps_of(&flight, control)?;
         Ok(Self {
-            name: self.name.clone(),
+            source: self.source.clone(),
             buffers: upload(device, &flight, &route, &geometry, control)?,
             route,
             flight,
@@ -88,6 +122,18 @@ impl Recording {
 
     pub fn log(&self) -> &FlightLog {
         self.flight.log()
+    }
+
+    /// The values at both ends of the colour scale.
+    pub fn scale(&self, coloring: Coloring) -> [f64; 2] {
+        let plot = match coloring {
+            Coloring::Flown | Coloring::Altitude => Plot::Altitude,
+            Coloring::Speed => Plot::Speed,
+        };
+        let values = self.log().channel(plot.channel());
+        let window = full_window(self.log().bounds().unwrap_or_default());
+        visible_range(&self.flight, values, self.pyramid(plot), window)
+            .map_or([0.0, 1.0], |(low, high)| [low, high])
     }
 
     pub fn pyramid(&self, plot: Plot) -> &Pyramid {
@@ -129,6 +175,13 @@ impl Plot {
         }
     }
 
+    pub const fn value(self, sample: &Sample) -> f64 {
+        match self {
+            Self::Altitude => sample.altitude_m,
+            Self::Speed => sample.speed_mps,
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::Altitude => "Altitude",
@@ -157,6 +210,7 @@ pub struct Session {
     pub selection_anchor: Option<i64>,
     pub hover_ms: Option<i64>,
     pub camera: Camera,
+    pub coloring: Coloring,
     preset: Option<Preset>,
     viewport: Vec2,
 }
@@ -165,6 +219,7 @@ pub struct Session {
 pub enum Preset {
     Overview,
     TopDown,
+    From(Side),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,6 +247,7 @@ impl Session {
             selection_anchor: None,
             hover_ms: None,
             camera,
+            coloring: Coloring::default(),
             preset: Some(Preset::Overview),
             viewport,
         }
@@ -219,6 +275,7 @@ impl Session {
         self.camera = match preset {
             Preset::Overview => route.overview(self.viewport),
             Preset::TopDown => route.top_down(self.viewport),
+            Preset::From(side) => route.from_side(side, self.viewport),
         };
         self.preset = Some(preset);
     }
@@ -240,12 +297,12 @@ impl Session {
         self.playback.cursor_ms()
     }
 
-    /// The last sample up to the cursor, and where the aircraft is known to have been last.
-    pub fn playhead(&self) -> (u32, Vec3) {
+    /// The last sample up to a time, and where the aircraft is known to have been last.
+    /// The last sample up to a time, and where the aircraft is known to have been last.
+    pub fn place_at(&self, time_ms: i64) -> Place {
         let route = &self.recording.route;
-        let cursor = self.cursor_ms();
-        let sample = self.flight().last_sample_at_or_before(cursor).unwrap_or(0);
-        let position = match self.flight().estimate(cursor) {
+        let sample = self.flight().last_sample_at_or_before(time_ms).unwrap_or(0);
+        let position = match self.flight().estimate(time_ms) {
             Estimate::Interpolated(at) => {
                 route.local(DVec3::new(at.east_m, at.north_m, at.altitude_m))
             }
@@ -279,7 +336,7 @@ mod tests {
     #[test]
     fn the_aircraft_moves_between_samples_but_waits_at_a_gap() {
         let (threshold, control) = (GapThreshold::default(), JobControl::default());
-        let sample_flight = Recording::load(None, threshold, None, &control).unwrap();
+        let sample_flight = Recording::load(Source::Sample, threshold, None, &control).unwrap();
         let mut session = Session::new(sample_flight, 1);
         let gap = session.flight().gap(0).unwrap();
         let times = session.recording.log().times()[..2].to_vec();
@@ -289,14 +346,14 @@ mod tests {
         session
             .playback
             .seek(times[0] + times[0].abs_diff(times[1]) as i64 / 4);
-        let (sample, position) = session.playhead();
+        let (sample, position) = session.place_at(session.cursor_ms());
         assert_eq!(sample, 0);
         assert!(position.distance(start.lerp(end, 0.25)) < 1e-4 * start.distance(end));
         assert!(start.distance(end) > 0.0);
 
         session.playback.seek(gap.left_ms + 1);
         assert_eq!(
-            session.playhead(),
+            session.place_at(session.cursor_ms()),
             (gap.left as u32, recorded.route.position(gap.left))
         );
     }

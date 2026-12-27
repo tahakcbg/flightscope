@@ -165,6 +165,11 @@ pub fn signed(value: f64, places: usize) -> String {
     }
 }
 
+/// The shortest text that names exactly this number.
+pub fn exact(value: f64) -> String {
+    format!("{value}").replace('-', "−")
+}
+
 pub fn count(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::with_capacity(digits.len() + digits.len() / 3);

@@ -1,5 +1,6 @@
 use eframe::egui::{
-    Align2, Painter, Pos2, Rangef, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2,
+    Align2, CursorIcon, Mesh, Painter, Pos2, Rangef, Rect, Response, Sense, Shape, Stroke, Ui,
+    pos2, vec2,
 };
 use flightscope_core::{Estimate, GapBand, TimeWindow, Trace, visible_range};
 
@@ -10,7 +11,8 @@ use crate::theme;
 use crate::time_axis::TimeAxis;
 use crate::widgets::{Status, plot_area};
 
-const GUTTER: f32 = 56.0;
+const NARROWEST_GUTTER: f32 = 40.0;
+const GRAB_DISTANCE: f32 = 5.0;
 const AXIS_HEIGHT: f32 = 20.0;
 const CROWDED: usize = 24;
 const PLOT_GAP: f32 = 6.0;
@@ -23,15 +25,31 @@ struct CacheKey {
     columns: usize,
 }
 
-#[derive(Debug, Default)]
+/// Shapes are rebuilt only when the plot changes, so playback just repeats them.
+#[derive(Default)]
 struct CachedTrace {
+    range_key: Option<(u64, TimeWindow)>,
+    range: Option<(f64, f64)>,
     key: Option<CacheKey>,
     trace: Trace,
-    range: Option<(f64, f64)>,
-    is_envelope: bool,
+    samples: usize,
+    drawn_in: Option<Rect>,
+    shapes: Vec<Shape>,
+    detail: Detail,
 }
 
-#[derive(Debug, Default)]
+/// How the samples in view are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Detail {
+    #[default]
+    Line,
+    /// Far enough apart to show every sample.
+    Samples,
+    /// The lowest and highest of this many samples in every column of pixels.
+    Range(usize),
+}
+
+#[derive(Default)]
 pub struct Charts {
     altitude: CachedTrace,
     speed: CachedTrace,
@@ -40,18 +58,142 @@ pub struct Charts {
 }
 
 impl CachedTrace {
-    fn refresh(&mut self, session: &Session, plot: Plot, key: CacheKey) {
-        if self.key == Some(key) {
-            return;
+    fn measure(&mut self, session: &Session, plot: Plot) {
+        let key = (session.generation, session.window);
+        if self.range_key != Some(key) {
+            let flight = session.flight();
+            let values = flight.log().channel(plot.channel());
+            let pyramid = session.recording.pyramid(plot);
+            self.range = visible_range(flight, values, pyramid, session.window);
+            self.range_key = Some(key);
         }
+    }
+
+    fn refresh(&mut self, session: &Session, plot: Plot, key: CacheKey, area: Rect) {
         let flight = session.flight();
         let values = flight.log().channel(plot.channel());
-        let pyramid = session.recording.pyramid(plot);
-        self.trace
-            .rebuild(flight, values, pyramid, key.window, key.columns);
-        self.range = visible_range(flight, values, pyramid, key.window);
-        self.is_envelope = key.window.samples(flight).len() > key.columns * 2;
-        self.key = Some(key);
+        if self.key != Some(key) {
+            let pyramid = session.recording.pyramid(plot);
+            self.trace
+                .rebuild(flight, values, pyramid, key.window, key.columns);
+            self.samples = key.window.samples(flight).len();
+            self.key = Some(key);
+            self.drawn_in = None;
+        }
+        if self.drawn_in == Some(area) {
+            return;
+        }
+        self.drawn_in = Some(area);
+        self.shapes.clear();
+
+        let spacing = area.width() / self.trace.point_count().max(1) as f32;
+        self.detail = if self.samples > key.columns * 4 {
+            Detail::Range(self.samples / key.columns.max(1))
+        } else if spacing >= DOT_SPACING {
+            Detail::Samples
+        } else {
+            Detail::Line
+        };
+        let axis = TimeAxis {
+            window: key.window,
+            range: area.x_range(),
+        };
+        let value_axis = ValueAxis::new(self.range, area.y_range());
+        let times = flight.log().times();
+        let window = key.window;
+        let position = |index: u32| {
+            let recorded_ms = times[index as usize];
+            let time_ms = recorded_ms.clamp(window.start_ms, window.end_ms);
+            let value = if time_ms == recorded_ms {
+                None
+            } else {
+                flight.value_between(values, time_ms)
+            };
+            let value = value.unwrap_or(values[index as usize]);
+            pos2(axis.x_of(time_ms), value_axis.y_of(value))
+        };
+        let is_shown =
+            |index: u32| (window.start_ms..=window.end_ms).contains(&times[index as usize]);
+        let stroke = match self.detail {
+            Detail::Samples | Detail::Line => Stroke::new(1.5, theme::ROUTE),
+            Detail::Range(_) => Stroke::new(1.0, theme::ROUTE),
+        };
+        let column = area.width() / key.columns.max(1) as f32;
+        if matches!(self.detail, Detail::Range(_)) {
+            let alone = self.trace.runs().filter(|run| run.len() == 1);
+            let columns = columns_of(alone.map(|run| position(run[0])), column);
+            push_fill(&mut self.shapes, &columns, column);
+        }
+        for run in self.trace.runs() {
+            if run.len() > 1 {
+                let points = run.iter().copied().map(position);
+                if matches!(self.detail, Detail::Range(_)) {
+                    push_range(&mut self.shapes, points, column, stroke);
+                } else {
+                    self.shapes.push(Shape::line(points.collect(), stroke));
+                }
+            }
+            if self.detail == Detail::Samples || run.len() == 1 {
+                let (radius, color) = if spacing >= DOT_SPACING {
+                    (2.5, theme::TEXT)
+                } else {
+                    (1.0, theme::ROUTE)
+                };
+                let dots = run.iter().filter(|&&index| is_shown(index));
+                self.shapes.extend(
+                    dots.map(|&index| Shape::circle_filled(position(index), radius, color)),
+                );
+            }
+        }
+    }
+}
+
+/// The lowest and highest point in every column of pixels.
+fn columns_of(points: impl Iterator<Item = Pos2>, column: f32) -> Vec<(f32, Rangef)> {
+    let mut columns: Vec<(f32, Rangef)> = Vec::new();
+    let mut current = f32::NAN;
+    for point in points {
+        let index = (point.x / column).floor();
+        match columns.last_mut() {
+            Some((_, span)) if index == current => {
+                *span = Rangef::new(span.min.min(point.y), span.max.max(point.y));
+            }
+            _ => columns.push(((index + 0.5) * column, Rangef::point(point.y))),
+        }
+        current = index;
+    }
+    columns
+}
+
+/// Fills the range in every column. Columns further apart than neighbours stay apart.
+fn push_fill(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], column: f32) {
+    let mut fill = Mesh::default();
+    let mut last_x = f32::NEG_INFINITY;
+    for &(x, span) in columns {
+        let next = fill.vertices.len() as u32;
+        fill.colored_vertex(pos2(x, span.min), theme::ENVELOPE_FILL);
+        fill.colored_vertex(pos2(x, span.max), theme::ENVELOPE_FILL);
+        if x - last_x < column * 2.5 {
+            fill.add_triangle(next - 2, next - 1, next);
+            fill.add_triangle(next - 1, next, next + 1);
+        }
+        last_x = x;
+    }
+    shapes.push(Shape::mesh(fill));
+}
+
+/// Fills the space between the lowest and the highest point of every column and outlines it.
+fn push_range(
+    shapes: &mut Vec<Shape>,
+    points: impl Iterator<Item = Pos2>,
+    column: f32,
+    stroke: Stroke,
+) {
+    let columns = columns_of(points, column);
+    push_fill(shapes, &columns, f32::INFINITY);
+    for edge in [|span: Rangef| span.min, |span: Rangef| span.max] {
+        let edge = columns.iter().map(|&(x, span)| pos2(x, edge(span)));
+        shapes.push(Shape::line(edge.collect(), stroke));
     }
 }
 
@@ -82,6 +224,16 @@ impl ValueAxis {
         }
     }
 
+    fn label_width(&self, painter: &Painter) -> f32 {
+        format::ticks(self.min, self.max, self.step)
+            .map(|value| {
+                let text = format::tick(value, self.step);
+                let galley = painter.layout_no_wrap(text, theme::label(), theme::TEXT_FAINT);
+                galley.size().x
+            })
+            .fold(0.0, f32::max)
+    }
+
     fn y_of(&self, value: f64) -> f32 {
         let share = ((value - self.min) / (self.max - self.min)) as f32;
         self.pixels.max - share * self.pixels.span()
@@ -91,8 +243,16 @@ impl ValueAxis {
 impl Charts {
     pub fn show(&mut self, ui: &mut Ui, session: &mut Session, actions: &mut Vec<Action>) {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let area_height = (rect.height() - theme::SPACE_2 - AXIS_HEIGHT - PLOT_GAP).max(0.0) * 0.5;
+        self.altitude.measure(session, Plot::Altitude);
+        self.speed.measure(session, Plot::Speed);
+        let gutter = [&self.altitude, &self.speed].map(|cached| {
+            let axis = ValueAxis::new(cached.range, Rangef::new(0.0, area_height));
+            axis.label_width(ui.painter())
+        });
+        let gutter = (gutter[0].max(gutter[1]) + theme::SPACE_4).max(NARROWEST_GUTTER);
         let plots = Rect::from_min_max(
-            pos2(rect.left() + GUTTER, rect.top() + theme::SPACE_2),
+            pos2(rect.left() + gutter.ceil(), rect.top() + theme::SPACE_2),
             pos2(rect.right() - theme::SPACE_3, rect.bottom() - AXIS_HEIGHT),
         );
         if plots.width() < 40.0 || plots.height() < 40.0 {
@@ -107,16 +267,14 @@ impl Charts {
             window: session.window,
             columns: (plots.width() * ui.pixels_per_point()).round() as usize,
         };
-        self.altitude.refresh(session, Plot::Altitude, key);
-        self.speed.refresh(session, Plot::Speed, key);
+        let upper = Rect::from_min_size(plots.min, vec2(plots.width(), area_height));
+        let lower = upper.translate(vec2(0.0, area_height + PLOT_GAP));
+        self.altitude.refresh(session, Plot::Altitude, key, upper);
+        self.speed.refresh(session, Plot::Speed, key, lower);
         if self.bands_key != Some(key) {
             GapBand::collect(session.flight(), key.window, key.columns, &mut self.bands);
             self.bands_key = Some(key);
         }
-
-        let height = (plots.height() - PLOT_GAP) * 0.5;
-        let upper = Rect::from_min_size(plots.min, vec2(plots.width(), height));
-        let lower = upper.translate(vec2(0.0, height + PLOT_GAP));
         let tick_step = time_grid_step(&axis);
         let frame = PlotFrame {
             painter: ui.painter(),
@@ -135,9 +293,16 @@ impl Charts {
             let response = plot_area(ui, area, plot.title(), &label, value);
             interact(ui, session, &axis, &response, actions);
         }
-        draw_time_marker(ui.painter(), session, &axis, plots);
         for area in [upper, lower] {
             label_gaps(ui.painter(), &axis, area, &self.bands);
+        }
+        draw_time_marker(ui.painter(), session, &axis, plots);
+        for (area, plot, cached) in [
+            (upper, Plot::Altitude, &self.altitude),
+            (lower, Plot::Speed, &self.speed),
+        ] {
+            let value_axis = ValueAxis::new(cached.range, area.y_range());
+            draw_crosshair(ui.painter(), session, &axis, &value_axis, plot, area);
         }
     }
 }
@@ -182,17 +347,20 @@ pub fn track_time(
         && let Some(pointer) = response.hover_pos()
     {
         session.hover_ms = Some(axis.time_at(pointer.x));
+        if opposite_edge(session, axis, pointer.x).is_some() {
+            ui.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
     }
     let Some(pointer) = response.interact_pointer_pos() else {
         return;
     };
     let time_ms = axis.time_at(axis.range.clamp(pointer.x));
-    let selecting = ui.input(|input| input.modifiers.shift);
-    if response.drag_started() && selecting {
-        let origin = ui
-            .input(|input| input.pointer.press_origin())
-            .map_or(time_ms, |origin| axis.time_at(axis.range.clamp(origin.x)));
-        session.selection_anchor = Some(origin);
+    if response.drag_started() {
+        let (origin, selecting) =
+            ui.input(|input| (input.pointer.press_origin(), input.modifiers.shift));
+        let origin = origin.unwrap_or(pointer).x;
+        session.selection_anchor = opposite_edge(session, axis, origin)
+            .or_else(|| selecting.then(|| axis.time_at(axis.range.clamp(origin))));
     }
     if let Some(anchor) = session.selection_anchor {
         actions.push(Action::Select(anchor.min(time_ms), anchor.max(time_ms)));
@@ -202,6 +370,18 @@ pub fn track_time(
     } else if response.dragged() || response.clicked() {
         actions.push(Action::Seek(time_ms));
     }
+}
+
+/// The far end of the interval if an end of it is within reach at this position.
+fn opposite_edge(session: &Session, axis: &TimeAxis, x: f32) -> Option<i64> {
+    let (start, end) = session.selection?;
+    let distance = |time_ms| (axis.x_of(time_ms) - x).abs();
+    let (nearest, opposite) = if distance(start) < distance(end) {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    (distance(nearest) <= GRAB_DISTANCE).then_some(opposite)
 }
 
 fn time_grid_step(axis: &TimeAxis) -> u64 {
@@ -241,7 +421,7 @@ pub fn draw_time_labels(
             Stroke::new(1.0, theme::GRID_MAJOR),
         );
         let text = format::time_tick(elapsed, step);
-        let galley = painter.layout_no_wrap(text, theme::small_number(), theme::TEXT_FAINT);
+        let galley = painter.layout_no_wrap(text, theme::label(), theme::TEXT_FAINT);
         let width = galley.size().x;
         let rightmost = (axis.range.max - width).max(axis.range.min);
         let left = (x - width * 0.5).clamp(axis.range.min, rightmost);
@@ -263,7 +443,7 @@ pub fn draw_gap_bands(painter: &Painter, axis: &TimeAxis, area: Rect, bands: &[G
         let right = axis.x_of(band.right_ms).min(area.right());
         let rect = Rect::from_x_y_ranges(left..=right.max(left + 1.5), area.y_range());
         painter.rect_filled(rect, 0, theme::GAP.gamma_multiply(0.07));
-        if rect.width() > 4.0 {
+        if rect.width() > 4.0 && band.gaps == 1 {
             theme::hatch(painter, rect, theme::GAP.gamma_multiply(0.32));
         }
         for x in [rect.left(), rect.right()] {
@@ -289,8 +469,6 @@ impl PlotFrame<'_> {
             tick_step,
             bands,
         } = *self;
-        let values = session.recording.log().channel(plot.channel());
-        let times = session.recording.log().times();
         let value_axis = ValueAxis::new(cached.range, area.y_range());
         painter.rect_filled(area, 0, theme::CANVAS);
         for value in format::ticks(value_axis.min, value_axis.max, value_axis.step) {
@@ -301,7 +479,7 @@ impl PlotFrame<'_> {
                     pos2(area.left() - theme::SPACE_2, y),
                     Align2::RIGHT_CENTER,
                     format::tick(value, value_axis.step),
-                    theme::small_number(),
+                    theme::label(),
                     theme::TEXT_FAINT,
                 );
             }
@@ -313,39 +491,7 @@ impl PlotFrame<'_> {
         draw_selection(&clipped, session, axis, area);
         draw_gap_bands(&clipped, axis, area, bands);
 
-        let window = axis.window;
-        let is_shown =
-            |index: u32| (window.start_ms..=window.end_ms).contains(&times[index as usize]);
-        let position = |index: u32| {
-            let recorded_ms = times[index as usize];
-            let time_ms = recorded_ms.clamp(window.start_ms, window.end_ms);
-            let value = if time_ms == recorded_ms {
-                None
-            } else {
-                session.flight().value_between(values, time_ms)
-            };
-            let value = value.unwrap_or(values[index as usize]);
-            pos2(axis.x_of(time_ms), value_axis.y_of(value))
-        };
-        let stroke = if cached.is_envelope {
-            Stroke::new(1.0, theme::ENVELOPE)
-        } else {
-            Stroke::new(1.5, theme::ROUTE)
-        };
-        let spacing = area.width() / cached.trace.point_count().max(1) as f32;
-        for run in cached.trace.runs() {
-            if spacing >= DOT_SPACING || run.len() == 1 {
-                let radius = if spacing >= DOT_SPACING { 2.0 } else { 1.0 };
-                clipped.extend(
-                    run.iter()
-                        .filter(|&&index| is_shown(index))
-                        .map(|&index| Shape::circle_filled(position(index), radius, theme::ROUTE)),
-                );
-            }
-            if run.len() > 1 {
-                clipped.line(run.iter().copied().map(position).collect(), stroke);
-            }
-        }
+        clipped.extend(cached.shapes.iter().cloned());
 
         let title = theme::backed_text(
             &clipped,
@@ -363,12 +509,23 @@ impl PlotFrame<'_> {
             plot,
             title.right_top(),
         );
-        if cached.is_envelope {
+        let note = match cached.detail {
+            Detail::Line | Detail::Samples if session.recording.route.is_sparse() => {
+                "Points only, samples are not connected".to_owned()
+            }
+            Detail::Line => String::new(),
+            Detail::Samples => "Dots are samples, the line is estimated".to_owned(),
+            Detail::Range(samples) => format!(
+                "Lowest to highest of {} samples per pixel",
+                format::count(samples as u64)
+            ),
+        };
+        if title.right() + 360.0 < area.right() && !note.is_empty() {
             theme::backed_text(
                 &clipped,
                 area.right_top() + vec2(-theme::SPACE_2, 5.0),
                 Align2::RIGHT_TOP,
-                "Lowest and highest sample per pixel",
+                &note,
                 theme::label(),
                 theme::TEXT_FAINT,
             );
@@ -394,7 +551,7 @@ fn label_gaps(painter: &Painter, axis: &TimeAxis, area: Rect, bands: &[GapBand])
         } else {
             format!("{} gaps", format::count(band.gaps as u64))
         };
-        let galley = painter.layout_no_wrap(text, theme::small_number(), theme::GAP);
+        let galley = painter.layout_no_wrap(text, theme::label(), theme::GAP);
         if galley.size().x + 12.0 > right - left {
             continue;
         }
@@ -419,10 +576,7 @@ fn draw_reading(
         Estimate::Interpolated(sample) => (Status::Estimated, Some(sample)),
         Estimate::Unknown => (Status::NoData, None),
     };
-    let value = sample.map(|sample| match plot {
-        Plot::Altitude => sample.altitude_m,
-        Plot::Speed => sample.speed_mps,
-    });
+    let value = sample.map(|sample| plot.value(&sample));
     let text = match (status, value) {
         (Status::Estimated, Some(value)) => format!("~{}", format::signed(value, 2)),
         (_, Some(value)) => format::signed(value, 2),
@@ -433,7 +587,7 @@ fn draw_reading(
         beside + vec2(theme::SPACE_2, -1.0),
         Align2::LEFT_TOP,
         &text,
-        theme::number(),
+        theme::body(),
         status.color(),
     );
     if let Some(value) = value {
@@ -477,19 +631,69 @@ fn draw_time_marker(painter: &Painter, session: &Session, axis: &TimeAxis, plots
         pos2(x, plots.bottom()),
         Stroke::new(1.0, theme::TEXT_FAINT),
     );
-    let text = hover_text(session, hover_ms);
-    let (offset, align) = if x > plots.center().x {
-        (-theme::SPACE_3, Align2::RIGHT_BOTTOM)
+    let clock = format::clock(session.elapsed(hover_ms));
+    let is_known = !matches!(session.flight().estimate(hover_ms), Estimate::Unknown);
+    let (text, color) = if is_known {
+        (clock, theme::TEXT)
     } else {
-        (theme::SPACE_3, Align2::LEFT_BOTTOM)
+        (format!("{clock}, no data"), theme::GAP)
     };
+    let galley = painter.layout_no_wrap(text, theme::label(), color);
+    let half = galley.size().x * 0.5 + 6.0;
+    let x = x.clamp(
+        plots.left() + half,
+        (plots.right() - half).max(plots.left() + half),
+    );
     theme::pill(
         painter,
-        pos2(x + offset, plots.bottom() - 6.0),
-        align,
-        &text,
-        theme::TEXT,
+        pos2(x, plots.bottom() + 2.0),
+        Align2::CENTER_TOP,
+        galley,
     );
+}
+
+/// Marks the value at the pointer on the trace and on the value axis.
+fn draw_crosshair(
+    painter: &Painter,
+    session: &Session,
+    axis: &TimeAxis,
+    value_axis: &ValueAxis,
+    plot: Plot,
+    area: Rect,
+) {
+    let Some(hover_ms) = session.hover_ms else {
+        return;
+    };
+    let (status, sample) = match session.flight().estimate(hover_ms) {
+        Estimate::Observed(sample) => (Status::Observed, sample),
+        Estimate::Interpolated(sample) => (Status::Estimated, sample),
+        Estimate::Unknown => return,
+    };
+    let value = plot.value(&sample);
+    let point = pos2(axis.x_of(hover_ms), value_axis.y_of(value));
+    if !area.contains(point) {
+        return;
+    }
+    let left = pos2(area.left(), point.y);
+    theme::dashed_line(painter, left, point, Stroke::new(1.0, theme::TEXT_FAINT));
+    painter.circle_filled(point, 5.0, theme::CANVAS);
+    status.paint(painter, point, 3.5);
+    let approximately = if status == Status::Estimated { "~" } else { "" };
+    let text = format!("{approximately}{}", format::signed(value, 2));
+    let galley = painter.layout_no_wrap(text, theme::label(), theme::TEXT);
+    let half = galley.size().y * 0.5 + 2.0;
+    let y = point.y.clamp(area.top() + half, area.bottom() - half);
+    let place = pos2(area.left() - 4.0, y);
+    if galley.size().x + 12.0 < area.left() - painter.clip_rect().left() {
+        theme::pill(painter, place, Align2::RIGHT_CENTER, galley);
+    } else {
+        theme::pill(
+            painter,
+            pos2(area.left() + 4.0, y),
+            Align2::LEFT_CENTER,
+            galley,
+        );
+    }
 }
 
 pub fn hover_text(session: &Session, time_ms: i64) -> String {

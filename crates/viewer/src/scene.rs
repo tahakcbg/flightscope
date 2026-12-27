@@ -20,7 +20,26 @@ const UNNOTICED_PIXELS: f32 = 0.25;
 
 /// Half a pixel, which antialiasing already hides.
 pub const PIXEL_ERROR: f32 = 0.5;
-const UNIFORM_ROWS: usize = 16;
+const UNIFORM_ROWS: usize = 23;
+const DOT_RADIUS: f32 = 3.0;
+const CROWDED_DOT_RADIUS: f32 = 1.5;
+const CROWDED_DOT_OPACITY: f32 = 0.3;
+const CASING_WIDTH: f32 = 8.0;
+
+/// Colouring by speed draws every sample, because the shorter versions of the line leave out
+/// samples whose speed differs.
+pub const MAX_SPEED_SAMPLES: usize = 2_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coloring {
+    #[default]
+    Flown,
+    Altitude,
+    Speed,
+}
+
+/// A point on the route and the last sample at or before it.
+pub type Place = (u32, Vec3);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneView {
@@ -33,6 +52,10 @@ pub struct SceneView {
     pub grid_step: f64,
     /// How far simplification may move anything on screen. Zero draws every sample.
     pub pixel_error: f32,
+    pub selection: Option<[Place; 2]>,
+    pub coloring: Coloring,
+    /// The altitudes above the scene's centre, or the speeds, at the ends of the colour scale.
+    pub scale: [f32; 2],
 }
 
 impl SceneView {
@@ -70,7 +93,9 @@ struct Layers {
     bindings: wgpu::BindGroup,
     floor: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
+    casing: wgpu::RenderPipeline,
     route: wgpu::RenderPipeline,
+    speed: wgpu::RenderPipeline,
     marks: wgpu::RenderPipeline,
 }
 
@@ -205,15 +230,36 @@ impl SceneRenderer {
         pass.draw(0..4, 0..1);
         let lens = view.camera.lens(view.viewport());
         let margin = MARGIN * view.pixels_per_point;
-        for (layer, pipeline, levels) in [
-            (Layer::Line, &self.layers.route, &buffers.lines),
-            (Layer::Shadow, &self.layers.shadow, &buffers.lines),
-            (Layer::Marks, &self.layers.marks, &buffers.marks),
-        ] {
-            pass.set_pipeline(pipeline);
-            for run in route.visible(layer, &lens, margin, view.pixel_error) {
-                levels[run.detail].draw(&mut pass, run.vertices, layer != Layer::Marks);
+        let visible = |layer, error| route.visible(layer, &lens, margin, error);
+        if let (Some([from, to]), Some(trail)) = (view.selection, buffers.trail()) {
+            pass.set_pipeline(&self.layers.casing);
+            if route.hidden_error(&lens) >= trail.error {
+                let range = trail.between(from.0, to.0);
+                trail.vertices.draw(&mut pass, range, true, None);
+            } else {
+                for run in visible(Layer::Laps, view.pixel_error) {
+                    buffers.lines[run.detail].draw(&mut pass, run.vertices, true, None);
+                }
             }
+        }
+        if let (Coloring::Speed, Some(speeds)) = (view.coloring, buffers.speeds()) {
+            pass.set_pipeline(&self.layers.speed);
+            for run in visible(Layer::Line, 0.0) {
+                buffers.lines[0].draw(&mut pass, run.vertices, true, Some(speeds));
+            }
+        } else {
+            pass.set_pipeline(&self.layers.route);
+            for run in visible(Layer::Line, view.pixel_error) {
+                buffers.lines[run.detail].draw(&mut pass, run.vertices, true, None);
+            }
+        }
+        pass.set_pipeline(&self.layers.shadow);
+        for run in visible(Layer::Shadow, view.pixel_error) {
+            buffers.lines[run.detail].draw(&mut pass, run.vertices, true, None);
+        }
+        pass.set_pipeline(&self.layers.marks);
+        for run in visible(Layer::Marks, view.pixel_error) {
+            buffers.marks[run.detail].draw(&mut pass, run.vertices, false, None);
         }
     }
 }
@@ -316,7 +362,19 @@ impl Layers {
                 constants: &[("FLATTEN", 1.0)],
                 ..line
             }),
+            casing: pipeline(PipelineSpec {
+                label: "selected interval",
+                constants: &[("CASING", 1.0)],
+                depth: BACKDROP,
+                ..line
+            }),
             route: pipeline(line),
+            speed: pipeline(PipelineSpec {
+                label: "route by speed",
+                vertex: "speed_vertex",
+                vertex_slots: 4,
+                ..line
+            }),
             marks: pipeline(PipelineSpec {
                 label: "marks",
                 vertex: "mark_vertex",
@@ -367,16 +425,26 @@ impl PipelineSpec<'_> {
         shader: &wgpu::ShaderModule,
         layout: &wgpu::PipelineLayout,
     ) -> wgpu::RenderPipeline {
-        let slot = |attributes| {
+        fn slot(
+            array_stride: u64,
+            attributes: &[wgpu::VertexAttribute],
+        ) -> Option<wgpu::VertexBufferLayout<'_>> {
             Some(wgpu::VertexBufferLayout {
-                array_stride: VERTEX_BYTES,
+                array_stride,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes,
             })
-        };
+        }
         let first = wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32];
         let second = wgpu::vertex_attr_array![2 => Float32x3, 3 => Uint32];
-        let slots = [slot(&first), slot(&second)];
+        let first_speed = wgpu::vertex_attr_array![4 => Float32];
+        let second_speed = wgpu::vertex_attr_array![5 => Float32];
+        let slots = [
+            slot(VERTEX_BYTES, &first),
+            slot(VERTEX_BYTES, &second),
+            slot(4, &first_speed),
+            slot(4, &second_speed),
+        ];
         let options = wgpu::PipelineCompilationOptions {
             constants: self.constants,
             ..Default::default()
@@ -435,10 +503,32 @@ fn uniform_rows(route: &Route, view: &SceneView) -> [[f32; 4]; UNIFORM_ROWS] {
         Projection::Perspective => (distance - reach * 0.6, distance + reach * 1.6),
         Projection::Orthographic => (f32::MAX * 0.25, f32::MAX * 0.5),
     };
-    let mark_radius = if route.mark_count() > CROWDED_MARKS {
+    let mark_radius = if route.is_sparse() {
+        0.0
+    } else if route.mark_count() > CROWDED_MARKS {
         CROWDED_MARK_RADIUS
     } else {
         MARK_RADIUS
+    };
+    // Crowded dots are small and let each other through, so that a dense place looks denser.
+    let (dot_radius, dot_opacity) = if route.is_sparse() {
+        let pixels = route.spacing() / view.camera.world_per_pixel(distance, size);
+        let room = (pixels / view.pixels_per_point / 10.0).clamp(0.0, 1.0);
+        (
+            CROWDED_DOT_RADIUS + (DOT_RADIUS - CROWDED_DOT_RADIUS) * room,
+            CROWDED_DOT_OPACITY + (1.0 - CROWDED_DOT_OPACITY) * room,
+        )
+    } else {
+        (DOT_RADIUS, 1.0)
+    };
+    let [from, to] = view.selection.unwrap_or_default();
+    let place = |(sample, point): Place| point.extend(f32::from_bits(sample)).to_array();
+    let [low, high] = view.scale;
+    let ramp = theme::RAMP;
+    let coloring = match view.coloring {
+        Coloring::Flown => 0,
+        Coloring::Altitude => 1,
+        Coloring::Speed => 2,
     };
     let color = |color: Color32| color.to_normalized_gamma_f32();
     [
@@ -454,8 +544,13 @@ fn uniform_rows(route: &Route, view: &SceneView) -> [[f32; 4]; UNIFORM_ROWS] {
         ],
         [grid_min.z, view.grid_step as f32, fade_near, fade_far],
         [grid_min.x, grid_min.y, grid_max.x, grid_max.y],
-        [phase.x, phase.y, 0.0, 0.0],
-        view.playhead.extend(f32::from_bits(view.played)).to_array(),
+        [
+            phase.x,
+            phase.y,
+            dot_radius * view.pixels_per_point,
+            CASING_WIDTH * view.pixels_per_point,
+        ],
+        place((view.played, view.playhead)),
         color(theme::CANVAS),
         color(theme::ROUTE),
         color(theme::ROUTE_AHEAD),
@@ -463,5 +558,17 @@ fn uniform_rows(route: &Route, view: &SceneView) -> [[f32; 4]; UNIFORM_ROWS] {
         color(theme::GRID),
         color(theme::GRID_MAJOR),
         color(theme::GAP),
+        color(theme::CASING),
+        place(from),
+        place(to),
+        color(ramp[0]),
+        color(ramp[1]),
+        color(ramp[2]),
+        [
+            low,
+            high.max(low + 1e-3),
+            f32::from_bits(coloring),
+            dot_opacity,
+        ],
     ]
 }

@@ -6,7 +6,7 @@ use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
 use flightscope::buffers::RouteBuffers;
 use flightscope::route::{Layer, Route};
-use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
+use flightscope::scene::{Coloring, PIXEL_ERROR, SceneRenderer, SceneView};
 use flightscope_core::{Flight, FlightLog, GapThreshold, JobControl, SAMPLE_FLIGHT, import};
 use glam::{Vec2, Vec3};
 
@@ -113,6 +113,9 @@ impl Scene {
             playhead: self.point(played),
             grid_step: 20.0,
             pixel_error: PIXEL_ERROR,
+            selection: None,
+            coloring: Coloring::Flown,
+            scale: [0.0, 1.0],
         }
     }
 
