@@ -43,7 +43,7 @@ cargo run --release -p flightscope-cli -- export flight.csv --from 18000 --to 27
 - Coordinates are local metres. There is no map, geodetic conversion or live connection.
 - Coordinates beyond ±1e9 and files beyond 4,294,967,295 lines are rejected.
 - The 3D view needs about 16 to 30 bytes of graphics memory per sample. If that is not available it shows a message and the plots keep working.
-- A file must not change while it is being read. Most changes are reported, but one that keeps the same number of lines can go unnoticed.
+- A file whose size or modification time changes during the import is rejected, so stop the recorder before opening its log.
 - A program that is killed during an export leaves a `.flightscope-*.partial` file behind.
 - There is no signed installer.
 

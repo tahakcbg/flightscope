@@ -90,23 +90,43 @@ pub fn open(path: &Path, control: &JobControl) -> Result<FlightLog, ImportError>
         path: path.to_owned(),
         source,
     };
-    let mut file = File::open(path).map_err(failed)?;
+    let file = File::open(path).map_err(failed)?;
     let metadata = file.metadata().map_err(failed)?;
-    let mut parallel = None;
-    if metadata.is_file() {
-        parallel = import_blocks(
-            |buffer, offset| read_at(&file, buffer, offset),
-            metadata.len(),
-            control,
-        )?;
-        file.rewind().map_err(failed)?;
-    }
-    let mut log = match parallel {
-        Some(log) => log,
-        None => import(file, control)?,
+    let mut log = if metadata.is_file() {
+        while_unchanged(&file, || read(&file, metadata.len(), control))?
+    } else {
+        import(file, control)?
     };
     log.source = Some(path.to_owned());
     Ok(log)
+}
+
+/// Any error but a cancellation may be the work of whoever changed the file, so a change wins.
+fn while_unchanged<T>(
+    file: &File,
+    read: impl FnOnce() -> Result<T, ImportError>,
+) -> Result<T, ImportError> {
+    let state = || {
+        let metadata = file.metadata().ok()?;
+        Some((metadata.len(), metadata.modified().ok()))
+    };
+    let before = state();
+    let result = read();
+    if state() == before || matches!(result, Err(ImportError::Cancelled)) {
+        result
+    } else {
+        Err(ImportError::Changed)
+    }
+}
+
+fn read(mut file: &File, length: u64, control: &JobControl) -> Result<FlightLog, ImportError> {
+    let read_at = |buffer: &mut [u8], offset| read_at(file, buffer, offset);
+    if let Some(log) = import_blocks(read_at, length, control)? {
+        return Ok(log);
+    }
+    file.rewind()
+        .map_err(|source| ImportError::Read { line: 1, source })?;
+    import(file, control)
 }
 
 #[cfg(unix)]
@@ -592,6 +612,29 @@ mod tests {
             &JobControl::default(),
         );
         assert!(matches!(result, Err(ImportError::Changed)));
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_an_error() {
+        type Change = fn(&File);
+        let changes: [Change; 3] = [
+            |file| file.set_len(40).unwrap(),
+            |file| file.set_len(4_000).unwrap(),
+            |file| file.set_modified(std::time::UNIX_EPOCH).unwrap(),
+        ];
+        for change in changes {
+            for result in [Ok(()), Err(ImportError::MissingHeader)] {
+                let file = tempfile::tempfile().unwrap();
+                file.set_len(400).unwrap();
+                let result = while_unchanged(&file, || {
+                    change(&file);
+                    result
+                });
+                assert!(matches!(result, Err(ImportError::Changed)));
+            }
+        }
+        let file = tempfile::tempfile().unwrap();
+        assert!(while_unchanged(&file, || Ok(())).is_ok());
     }
 
     #[test]

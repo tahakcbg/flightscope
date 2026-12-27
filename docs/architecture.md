@@ -32,7 +32,7 @@ flowchart LR
 
 There is no index file on disk. A million rows parse in about 5 ms, so a cache would add a way to be stale and save little.
 
-A file is split into one block per core. Each block is read twice, first to count lines and note where cells end, then to parse numbers straight into the shared columns. Anything unusual, such as a quote or a malformed cell, hands the whole file to a plain sequential reader, which is also what names errors. Both must agree, and tests compare them.
+A file is read in blocks of 256 KiB, shared out to one thread per core. Each block is read twice: first to count its lines, which fixes where its rows go, then to parse them straight into the shared columns. A plain sequential reader takes over when the header is not in the first block, when a line is too long for this scheme, or when a read fails early. Both readers must give the same result and name the same first error, and tests compare them.
 
 ## Threads
 

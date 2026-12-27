@@ -15,7 +15,7 @@ Tests are named by file and function. `core`, `cli` and `viewer` are the folders
 | Bad headers name the column, bad cells the line and column, truncated records the line | `core/tests/import.rs` header_errors_name_the_column, malformed_cells_report_line_column_and_value, invalid_text_is_reported_without_panicking |
 | Empty file, header only and one row | `core/tests/import.rs` an_empty_file_is_rejected, a_header_without_rows_is_an_empty_recording, one_row_is_a_valid_recording |
 | The parallel and the sequential reader agree, also on malformed files | `core/tests/import.rs` a_file_of_many_blocks_matches_an_independent_reader, a_time_with_a_decimal_point_is_rejected_on_every_line |
-| A file that changes while it is read is an error | `core/src/import.rs` a_file_with_more_rows_than_were_counted_is_an_error |
+| A file that changes while it is read is an error | `core/src/import.rs` a_file_that_changes_while_it_is_read_is_an_error, a_file_with_more_rows_than_were_counted_is_an_error |
 | Missing samples are estimated only at a steady rate | `core/tests/flight.rs` missing_samples_are_estimated_only_for_regular_recordings |
 | The full 64-bit time range does not overflow | `core/tests/flight.rs` extreme_timestamps_do_not_overflow; `core/tests/reduce.rs` the_full_integer_range_reduces_without_overflow |
 | Memory for anomaly details is bounded | `core/tests/import.rs` anomaly_details_are_bounded_while_counts_stay_exact |
