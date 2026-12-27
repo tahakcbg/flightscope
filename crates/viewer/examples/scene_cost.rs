@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::hint::black_box;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eframe::egui_wgpu::{RenderState, RendererOptions};
@@ -13,7 +13,7 @@ use flightscope::recording::Recording;
 use flightscope::route::{Layer, Route};
 use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
 use flightscope_core::log::HEADER;
-use flightscope_core::{GapThreshold, JobControl};
+use flightscope_core::{ExportError, GapThreshold, ImportError, JobControl, export_interval};
 use glam::{Vec2, Vec3};
 
 const FRAMES: usize = 200;
@@ -30,12 +30,18 @@ struct Cli {
     repeats: usize,
 }
 
+type Failure = Box<dyn Error + Send + Sync>;
+type Outcome<T = bool> = Result<T, Failure>;
+
 struct Report {
     data: String,
 }
 
 impl Report {
     fn times(&self, op: &str, mut micros: Vec<f64>) {
+        if micros.is_empty() {
+            return;
+        }
         micros.sort_by(f64::total_cmp);
         let at = |share: f64| micros[((micros.len() - 1) as f64 * share).round() as usize];
         println!(
@@ -63,7 +69,42 @@ fn repeat<T>(count: usize, mut work: impl FnMut(usize) -> T) -> Vec<f64> {
         .collect()
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn try_repeat<T, E>(count: usize, work: impl Fn() -> Result<T, E>) -> Result<Vec<f64>, E> {
+    let mut failure = None;
+    let micros = repeat(count, |_| work().map_err(|error| failure = Some(error)));
+    failure.map_or(Ok(micros), Err)
+}
+
+/// Times from cancelling a job at different moments until its thread has stopped. Jobs that end
+/// before they are cancelled are left out. The work returns whether it was cancelled.
+fn stops(typical_us: f64, work: impl Fn(&JobControl) -> Outcome + Sync) -> Outcome<Vec<f64>> {
+    const MOMENTS: u32 = 40;
+    let mut micros = Vec::new();
+    for moment in 0..MOMENTS {
+        let control = JobControl::default();
+        let share = f64::from(moment) / f64::from(MOMENTS);
+        let (cancelled, ended) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| (work(&control), Instant::now()));
+            std::thread::sleep(Duration::from_secs_f64(typical_us * share / 1e6));
+            let cancelled = Instant::now();
+            control.cancel();
+            (cancelled, worker.join())
+        });
+        let (was_cancelled, stopped) = ended.map_err(|_| "a cancelled job crashed")?;
+        if was_cancelled? {
+            micros.push((stopped - cancelled).as_secs_f64() * 1e6);
+        }
+    }
+    Ok(micros)
+}
+
+fn median(micros: &[f64]) -> f64 {
+    let mut sorted = micros.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted[sorted.len() / 2]
+}
+
+fn main() -> Outcome<()> {
     let cli = Cli::parse();
     let report = Report {
         data: cli
@@ -84,35 +125,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     let threshold = GapThreshold::default();
     let load = |gpu| Recording::load(Some(&cli.file), threshold, gpu, &control);
     let recording = load(Some(&state.device))?;
-    report.times("load_without_gpu", repeat(cli.repeats, |_| load(None)));
+    report.times("load_without_gpu", try_repeat(cli.repeats, || load(None))?);
     let wait = || state.device.poll(wgpu::PollType::wait_indefinitely());
-    report.times(
-        "load",
-        repeat(cli.repeats, |_| (load(Some(&state.device)), wait())),
-    );
+    let loads = try_repeat(cli.repeats, || {
+        let loaded = load(Some(&state.device))?;
+        wait()?;
+        Ok::<_, Failure>(loaded)
+    })?;
+    let stopped = stops(median(&loads), |control| {
+        match Recording::load(Some(&cli.file), threshold, Some(&state.device), control) {
+            Err(ImportError::Cancelled) => Ok(true),
+            result => Ok(result.map(|_| false)?),
+        }
+    });
+    report.times("load", loads);
+    report.times("cancel_load", stopped?);
     let route = &recording.route;
     let flight = &recording.flight;
     report.times(
         "route",
-        repeat(cli.repeats, |_| Route::new(flight, &control)),
+        try_repeat(cli.repeats, || Route::new(flight, &control))?,
     );
     let changed = GapThreshold::from_millis(700).ok_or("a zero threshold")?;
-    report.times(
-        "threshold_change",
-        repeat(cli.repeats, |_| {
-            (
-                recording.with_threshold(changed, Some(&state.device), &control),
-                wait(),
-            )
-        }),
-    );
+    let changes = try_repeat(cli.repeats, || {
+        let changed = recording.with_threshold(changed, Some(&state.device), &control)?;
+        wait()?;
+        Ok::<_, Failure>(changed)
+    })?;
+    let stopped = stops(median(&changes), |control| {
+        let changed = recording.with_threshold(changed, Some(&state.device), control);
+        Ok(changed.is_err())
+    });
+    report.times("threshold_change", changes);
+    report.times("cancel_threshold_change", stopped?);
+    if let Some(bounds) = recording.log().bounds() {
+        let folder = tempfile::tempdir()?;
+        let target = folder.path().join("export.csv");
+        let export = |control: &JobControl| export_interval(flight.log(), bounds, &target, control);
+        let exports = try_repeat(cli.repeats.min(5), || export(&control))?;
+        let stopped = stops(median(&exports), |control| match export(control) {
+            Err(ExportError::Cancelled) => Ok(true),
+            result => Ok(result.map(|_| false)?),
+        });
+        report.times("cancel_export", stopped?);
+        report.times("export", exports);
+    }
     let (_, geometry) = Route::new(flight, &control)?;
     report.times(
         "gpu_upload",
-        repeat(cli.repeats, |_| {
-            let buffers = RouteBuffers::upload(&state.device, flight, route, &geometry, &control);
-            (buffers, wait())
-        }),
+        try_repeat(cli.repeats, || {
+            let buffers = RouteBuffers::upload(&state.device, flight, route, &geometry, &control)
+                .map_err(|error| format!("{error:?}"))?;
+            wait()?;
+            Ok::<_, Failure>(buffers)
+        })?,
     );
 
     let viewport = Vec2::new(SIZE[0] as f32, SIZE[1] as f32);
@@ -212,7 +278,7 @@ impl Bench<'_> {
         mut camera: Camera,
         pixel_error: f32,
         change: impl Fn(&mut Camera, usize),
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Outcome<()> {
         let route = &self.recording.route;
         let last = route.len().saturating_sub(1);
         let mut renderer = SceneRenderer::new(&self.state.device);
