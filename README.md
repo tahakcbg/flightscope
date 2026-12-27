@@ -63,4 +63,4 @@ cargo run --release -p flightscope-cli -- export flight.csv --from 18000 --to 27
 - [45-second demo script](docs/demo.md)
 - [Commit guide](CONTRIBUTING.md)
 
-The interface uses the B612 typeface under the SIL Open Font License, included in `crates/viewer/assets/fonts/OFL.txt`. The project itself has no licence yet.
+The interface uses the B612 typeface under the SIL Open Font License, included in `crates/viewer/assets/fonts/OFL.txt`.
