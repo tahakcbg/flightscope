@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use eframe::wgpu;
 use flightscope_core::{
     Cancelled, Channel, Estimate, Flight, FlightLog, GapThreshold, ImportError, JobControl,
     Playback, Pyramid, SAMPLE_FLIGHT, TimeWindow, import, open,
@@ -8,7 +9,7 @@ use flightscope_core::{
 
 use glam::{DVec3, Vec2, Vec3};
 
-use crate::buffers::{Gpu, OutOfMemory, RouteBuffers, UploadError};
+use crate::buffers::{OutOfMemory, RouteBuffers, UploadError};
 use crate::camera::Camera;
 use crate::route::{Geometry, Route};
 use crate::time_axis::full_window;
@@ -30,7 +31,7 @@ impl Recording {
     pub fn load(
         path: Option<&Path>,
         threshold: GapThreshold,
-        gpu: Option<&Gpu>,
+        device: Option<&wgpu::Device>,
         control: &JobControl,
     ) -> Result<Self, ImportError> {
         let (log, name) = match path {
@@ -40,14 +41,14 @@ impl Recording {
             }
             None => (import(SAMPLE_FLIGHT, control)?, SAMPLE_NAME.to_owned()),
         };
-        Ok(Self::new(name, log, threshold, gpu, control)?)
+        Ok(Self::new(name, log, threshold, device, control)?)
     }
 
     fn new(
         name: String,
         log: FlightLog,
         threshold: GapThreshold,
-        gpu: Option<&Gpu>,
+        device: Option<&wgpu::Device>,
         control: &JobControl,
     ) -> Result<Self, Cancelled> {
         let altitude = Arc::new(Pyramid::new(log.channel(Channel::Altitude)));
@@ -58,7 +59,7 @@ impl Recording {
         let (route, geometry) = Route::new(&flight, control)?;
         Ok(Self {
             name,
-            buffers: upload(gpu, &flight, &route, &geometry, control)?,
+            buffers: upload(device, &flight, &route, &geometry, control)?,
             route,
             flight,
             altitude,
@@ -69,7 +70,7 @@ impl Recording {
     pub fn with_threshold(
         &self,
         threshold: GapThreshold,
-        gpu: Option<&Gpu>,
+        device: Option<&wgpu::Device>,
         control: &JobControl,
     ) -> Result<Self, Cancelled> {
         let flight = Flight::new(Arc::clone(self.flight.log()), threshold);
@@ -77,7 +78,7 @@ impl Recording {
         let (route, geometry) = self.route.with_gaps_of(&flight, control)?;
         Ok(Self {
             name: self.name.clone(),
-            buffers: upload(gpu, &flight, &route, &geometry, control)?,
+            buffers: upload(device, &flight, &route, &geometry, control)?,
             route,
             flight,
             altitude: Arc::clone(&self.altitude),
@@ -98,16 +99,16 @@ impl Recording {
 }
 
 fn upload(
-    gpu: Option<&Gpu>,
+    device: Option<&wgpu::Device>,
     flight: &Flight,
     route: &Route,
     geometry: &Geometry,
     control: &JobControl,
 ) -> Result<Option<Result<RouteBuffers, OutOfMemory>>, Cancelled> {
-    let Some(gpu) = gpu else {
+    let Some(device) = device else {
         return Ok(None);
     };
-    match RouteBuffers::upload(gpu, flight, route, geometry, control) {
+    match RouteBuffers::upload(device, flight, route, geometry, control) {
         Ok(buffers) => Ok(Some(Ok(buffers))),
         Err(UploadError::OutOfMemory) => Ok(Some(Err(OutOfMemory))),
         Err(UploadError::Cancelled) => Err(Cancelled),

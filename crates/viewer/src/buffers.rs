@@ -1,7 +1,6 @@
 use std::fmt;
 use std::ops::Range;
 
-use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use flightscope_core::{Cancelled, Flight, JobControl, parallel};
 
@@ -11,22 +10,6 @@ use crate::route::{Geometry, Route};
 pub const VERTEX_BYTES: u64 = size_of::<Vertex>() as u64;
 const PAGE: usize = 1 << 20;
 const TASK_VERTICES: usize = 1 << 14;
-
-/// The device that buffers are created on. Workers use it to upload without blocking the window.
-#[derive(Clone, Debug)]
-pub struct Gpu {
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-}
-
-impl From<&RenderState> for Gpu {
-    fn from(state: &RenderState) -> Self {
-        Self {
-            device: state.device.clone(),
-            queue: state.queue.clone(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutOfMemory;
@@ -60,19 +43,25 @@ pub struct RouteBuffers {
 
 impl RouteBuffers {
     pub fn upload(
-        gpu: &Gpu,
+        device: &wgpu::Device,
         flight: &Flight,
         route: &Route,
         geometry: &Geometry,
         control: &JobControl,
     ) -> Result<Self, UploadError> {
         let copy = |label, vertices: &Vec<Vertex>| {
-            Vertices::upload(gpu, label, vertices.len(), |index| vertices[index], control)
+            Vertices::upload(
+                device,
+                label,
+                vertices.len(),
+                |index| vertices[index],
+                control,
+            )
         };
         let mut lines = Vec::new();
         if route.has_lines() {
             let (count, vertex) = route.every_vertex(flight);
-            lines.push(Vertices::upload(gpu, "route", count, vertex, control)?);
+            lines.push(Vertices::upload(device, "route", count, vertex, control)?);
             for level in &geometry.lines {
                 lines.push(copy("route detail", level)?);
             }
@@ -102,8 +91,10 @@ pub struct Vertices {
 }
 
 impl Vertices {
+    /// Only fills mapped memory, because a submission from a worker makes wgpu fail if the window
+    /// is being resized. The copy to the GPU goes along with the next frame.
     fn upload(
-        gpu: &Gpu,
+        device: &wgpu::Device,
         label: &str,
         len: usize,
         vertex: impl Fn(usize) -> Vertex + Sync,
@@ -111,33 +102,36 @@ impl Vertices {
     ) -> Result<Self, UploadError> {
         let total = u32::try_from(len).map_err(|_| UploadError::OutOfMemory)?;
         let mut pages = Vec::with_capacity(len.div_ceil(PAGE));
-        let mut staged = vec![[0; 4]; len.min(PAGE + 1)];
         for start in (0..len).step_by(PAGE) {
             control.checkpoint()?;
-            let staged = &mut staged[..(len - start).min(PAGE + 1)];
-            let tasks = staged.chunks_mut(TASK_VERTICES).enumerate().collect();
-            parallel::map(
-                tasks,
-                || (),
-                |(), (task, vertices): (usize, &mut [Vertex])| {
-                    for (index, slot) in (start + task * TASK_VERTICES..).zip(vertices) {
-                        *slot = vertex(index);
-                    }
-                },
-            );
-            let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let page = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            let size = (len - start).min(PAGE + 1);
+            let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let page = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: staged.len() as u64 * VERTEX_BYTES,
+                size: size as u64 * VERTEX_BYTES,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+                mapped_at_creation: true,
             });
-            gpu.queue
-                .write_buffer(&page, 0, bytemuck::cast_slice(staged));
-            gpu.queue.submit([]);
             if pollster::block_on(memory.pop()).is_some() {
                 return Err(UploadError::OutOfMemory);
             }
+            let written = parallel::map(
+                (0..size).step_by(TASK_VERTICES).collect(),
+                || (),
+                |(), first| {
+                    let vertices = first..size.min(first + TASK_VERTICES);
+                    let bytes = [vertices.start, vertices.end].map(|at| at as u64 * VERTEX_BYTES);
+                    let mut mapped = page.get_mapped_range_mut(bytes[0]..bytes[1])?;
+                    let (places, _) = mapped.slice(..).into_chunks();
+                    let vertices = vertices.map(|index| vertex(start + index));
+                    places.write_iter(vertices.map(bytemuck::cast::<Vertex, [u8; 16]>));
+                    Ok::<_, wgpu::MapRangeError>(())
+                },
+            );
+            if written.iter().any(Result::is_err) {
+                return Err(UploadError::OutOfMemory);
+            }
+            page.unmap();
             pages.push(page);
         }
         Ok(Self { pages, len: total })

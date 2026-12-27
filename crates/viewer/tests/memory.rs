@@ -5,7 +5,7 @@ use std::sync::Arc;
 use eframe::egui_wgpu::{RenderState, RendererOptions};
 use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
-use flightscope::buffers::{Gpu, RouteBuffers};
+use flightscope::buffers::RouteBuffers;
 use flightscope::route::Route;
 use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
 use flightscope_core::{Flight, GapThreshold, JobControl, import};
@@ -44,10 +44,9 @@ fn memory_in_use(state: &RenderState) -> Option<u64> {
 #[ignore = "needs a GPU adapter"]
 fn replacing_recordings_does_not_accumulate_memory() {
     let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
-    let gpu = Gpu::from(&state);
     let control = JobControl::default();
     let mut csv = "time_ms,east_m,north_m,altitude_m,speed_mps\n".to_owned();
-    for index in 0..50_000 {
+    for index in 0..250_000 {
         let (north, east) = (f64::from(index) * 0.01).sin_cos();
         writeln!(csv, "{},{east},{north},5,1", index * 100).unwrap();
     }
@@ -58,7 +57,8 @@ fn replacing_recordings_does_not_accumulate_memory() {
     let mut renderer = SceneRenderer::new(&state.device);
     let mut replace = || {
         let (route, geometry) = Route::new(&flight, &control).unwrap();
-        let buffers = RouteBuffers::upload(&gpu, &flight, &route, &geometry, &control).unwrap();
+        let buffers =
+            RouteBuffers::upload(&state.device, &flight, &route, &geometry, &control).unwrap();
         let view = SceneView {
             camera: route.overview(Vec2::new(960.0, 640.0)),
             size: [960, 640],

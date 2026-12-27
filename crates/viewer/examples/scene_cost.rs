@@ -7,7 +7,7 @@ use clap::Parser;
 use eframe::egui_wgpu::{RenderState, RendererOptions};
 use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
-use flightscope::buffers::{Gpu, RouteBuffers};
+use flightscope::buffers::RouteBuffers;
 use flightscope::camera::Camera;
 use flightscope::recording::Recording;
 use flightscope::route::{Layer, Route};
@@ -74,7 +74,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             .into_owned(),
     };
     let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
-    let gpu = Gpu::from(&state);
     let info = state.adapter.get_info();
     println!(
         r#"{{"data":"{}","op":"setup","adapter":"{}","backend":"{:?}","target":{SIZE:?},"samples_per_pixel":4}}"#,
@@ -84,10 +83,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let control = JobControl::default();
     let threshold = GapThreshold::default();
     let load = |gpu| Recording::load(Some(&cli.file), threshold, gpu, &control);
-    let recording = load(Some(&gpu))?;
+    let recording = load(Some(&state.device))?;
     report.times("load_without_gpu", repeat(cli.repeats, |_| load(None)));
-    let wait = || gpu.device.poll(wgpu::PollType::wait_indefinitely());
-    report.times("load", repeat(cli.repeats, |_| (load(Some(&gpu)), wait())));
+    let wait = || state.device.poll(wgpu::PollType::wait_indefinitely());
+    report.times(
+        "load",
+        repeat(cli.repeats, |_| (load(Some(&state.device)), wait())),
+    );
     let route = &recording.route;
     let flight = &recording.flight;
     report.times(
@@ -99,7 +101,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "threshold_change",
         repeat(cli.repeats, |_| {
             (
-                recording.with_threshold(changed, Some(&gpu), &control),
+                recording.with_threshold(changed, Some(&state.device), &control),
                 wait(),
             )
         }),
@@ -108,7 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     report.times(
         "gpu_upload",
         repeat(cli.repeats, |_| {
-            let buffers = RouteBuffers::upload(&gpu, flight, route, &geometry, &control);
+            let buffers = RouteBuffers::upload(&state.device, flight, route, &geometry, &control);
             (buffers, wait())
         }),
     );
@@ -176,7 +178,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     bench.frames("gpu_every_sample", overview, 0.0, orbit)?;
     let header = tempfile::NamedTempFile::new()?;
     std::fs::write(&header, HEADER.join(","))?;
-    let empty = Recording::load(Some(header.path()), threshold, Some(&gpu), &control)?;
+    let empty = Recording::load(
+        Some(header.path()),
+        threshold,
+        Some(&state.device),
+        &control,
+    )?;
     let Some(Ok(buffers)) = &empty.buffers else {
         return Err("the empty route could not be uploaded".into());
     };

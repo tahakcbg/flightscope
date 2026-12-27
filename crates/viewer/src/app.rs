@@ -6,12 +6,12 @@ use std::sync::Arc;
 use eframe::egui::{
     self, Align, CentralPanel, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, Stroke, Ui,
 };
+use eframe::wgpu;
 use flightscope_core::{
     Cancelled, ExportError, ExportSummary, GapThreshold, ImportError, Reading, TimeWindow,
     export_interval,
 };
 
-use crate::buffers::Gpu;
 use crate::charts::Charts;
 use crate::jobs::{Job, Latest, Progress};
 use crate::recording::{CameraMove, Preset, Recording, SAMPLE_NAME, Session};
@@ -102,7 +102,7 @@ pub struct FlightScope {
     generation: u64,
     threshold: GapThreshold,
     threshold_draft: u64,
-    gpu: Option<Gpu>,
+    device: Option<wgpu::Device>,
     renderer: Option<SceneRenderer>,
     source: Source,
     import: Latest<Result<Recording, ImportError>>,
@@ -126,7 +126,10 @@ impl FlightScope {
             generation: 0,
             threshold,
             threshold_draft: threshold.as_millis(),
-            gpu: cc.wgpu_render_state.as_ref().map(Gpu::from),
+            device: cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|state| state.device.clone()),
             renderer: cc
                 .wgpu_render_state
                 .as_ref()
@@ -189,9 +192,9 @@ impl FlightScope {
         let threshold = self.threshold;
         self.notice = None;
         self.source = Source { label, total_bytes };
-        let gpu = self.gpu.clone();
+        let device = self.device.clone();
         let started = self.import.start(ctx, move |control| {
-            Recording::load(path.as_deref(), threshold, gpu.as_ref(), control)
+            Recording::load(path.as_deref(), threshold, device.as_ref(), control)
         });
         if let Err(error) = started {
             self.report_error(format!("Cannot start the import: {error}."));
@@ -231,9 +234,9 @@ impl FlightScope {
             self.reindex.cancel();
             return;
         }
-        let gpu = self.gpu.clone();
+        let device = self.device.clone();
         let started = self.reindex.start(ctx, move |control| {
-            recording.with_threshold(threshold, gpu.as_ref(), control)
+            recording.with_threshold(threshold, device.as_ref(), control)
         });
         if let Err(error) = started {
             self.abandon_reindex(&format!("Cannot rebuild the index: {error}."));

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use eframe::egui_wgpu::{RenderState, RendererOptions};
 use eframe::wgpu;
 use egui_kittest::wgpu::{create_render_state, default_wgpu_setup};
-use flightscope::buffers::{Gpu, RouteBuffers};
+use flightscope::buffers::RouteBuffers;
 use flightscope::route::{Layer, Route};
 use flightscope::scene::{PIXEL_ERROR, SceneRenderer, SceneView};
 use flightscope_core::{Flight, FlightLog, GapThreshold, JobControl, SAMPLE_FLIGHT, import};
@@ -73,8 +73,8 @@ impl Scene {
         let control = JobControl::default();
         let flight = Flight::new(Arc::new(log), GapThreshold::default());
         let (route, geometry) = Route::new(&flight, &control).unwrap();
-        let gpu = Gpu::from(state);
-        let buffers = RouteBuffers::upload(&gpu, &flight, &route, &geometry, &control).unwrap();
+        let buffers =
+            RouteBuffers::upload(&state.device, &flight, &route, &geometry, &control).unwrap();
         Self { route, buffers }
     }
 
