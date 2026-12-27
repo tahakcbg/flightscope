@@ -161,6 +161,36 @@ fn isolated_samples_are_reduced_to_the_lowest_and_highest_of_a_column() {
 }
 
 #[test]
+fn wide_gaps_around_a_lone_sample_keep_their_own_bands() {
+    let flight = flight(
+        &[
+            (0, 0.0),
+            (10, 0.0),
+            (5_000, 0.0),
+            (9_990, 0.0),
+            (9_995, 0.0),
+            (10_000, 0.0),
+        ],
+        1,
+    );
+    let mut bands = Vec::new();
+    GapBand::collect(&flight, full_window(&flight), 200, &mut bands);
+    let spans: Vec<(i64, i64, usize)> = bands
+        .iter()
+        .map(|band| (band.left_ms, band.right_ms, band.gaps))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            (0, 10, 1),
+            (10, 5_000, 1),
+            (5_000, 9_990, 1),
+            (9_990, 10_000, 2)
+        ]
+    );
+}
+
+#[test]
 fn a_one_sample_spike_survives_every_width() {
     let mut samples: Vec<(i64, f64)> = (0..100_000).map(|i| (i * 100, 50.0)).collect();
     samples[73_219].1 = 90.0;

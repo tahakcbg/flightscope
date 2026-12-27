@@ -341,6 +341,7 @@ impl ColumnReducer<'_> {
     }
 }
 
+/// A gap that is wide enough to be seen, or several narrow ones with little between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GapBand {
     pub left_ms: i64,
@@ -349,6 +350,9 @@ pub struct GapBand {
 }
 
 impl GapBand {
+    /// Gaps of at least this many columns keep a band of their own.
+    const WIDE: u64 = 24;
+
     pub fn collect(flight: &Flight, window: TimeWindow, columns: usize, bands: &mut Vec<Self>) {
         bands.clear();
         let times = flight.log().times();
@@ -356,14 +360,19 @@ impl GapBand {
         let left_ms = |gap: usize| times[lefts[gap] as usize];
         let right_ms = |gap: usize| times[lefts[gap] as usize + 1];
         let resolution = window.span_ms() / columns.max(1) as u64;
+        let is_wide = |gap: usize| {
+            left_ms(gap).abs_diff(right_ms(gap)) >= resolution.max(1).saturating_mul(Self::WIDE)
+        };
 
         let mut gap = lefts.partition_point(|&left| times[left as usize + 1] <= window.start_ms);
         while gap < lefts.len() && left_ms(gap) < window.end_ms {
             let first = gap;
-            loop {
+            while !is_wide(gap) {
                 let reach = right_ms(gap).saturating_add_unsigned(resolution);
                 let last = lefts[gap..].partition_point(|&left| times[left as usize] < reach);
                 let next = gap + last.max(1) - 1;
+                // Only the last of them can be wide, since the others start and end within reach.
+                let next = next - usize::from(next > gap && is_wide(next));
                 if next == gap || right_ms(gap) >= window.end_ms {
                     break;
                 }
