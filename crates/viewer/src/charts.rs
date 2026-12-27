@@ -118,18 +118,31 @@ impl CachedTrace {
             Detail::Samples | Detail::Line => Stroke::new(1.5, theme::ROUTE),
             Detail::Range(_) => Stroke::new(1.0, theme::ROUTE),
         };
-        let column = area.width() / key.columns.max(1) as f32;
+        let count = key.columns.max(1);
+        let column = area.width() / count as f32;
+        let columns_of = |run: &mut dyn Iterator<Item = u32>| {
+            spans(run.map(|index| {
+                let time_ms = times[index as usize].clamp(window.start_ms, window.end_ms);
+                let middle = window.column_of(time_ms, count) as f32 + 0.5;
+                pos2(area.left() + middle * column, position(index).y)
+            }))
+        };
         if matches!(self.detail, Detail::Range(_)) {
-            let alone = self.trace.runs().filter(|run| run.len() == 1);
-            let columns = columns_of(alone.map(|run| position(run[0])), column);
+            let mut alone = self
+                .trace
+                .runs()
+                .filter(|run| run.len() == 1)
+                .map(|run| run[0]);
+            let columns = columns_of(&mut alone);
             push_fill(&mut self.shapes, &columns, column);
         }
         for run in self.trace.runs() {
             if run.len() > 1 {
-                let points = run.iter().copied().map(position);
                 if matches!(self.detail, Detail::Range(_)) {
-                    push_range(&mut self.shapes, points, column, stroke);
+                    let columns = columns_of(&mut run.iter().copied());
+                    push_range(&mut self.shapes, &columns, stroke);
                 } else {
+                    let points = run.iter().copied().map(position);
                     self.shapes.push(Shape::line(points.collect(), stroke));
                 }
             }
@@ -148,19 +161,16 @@ impl CachedTrace {
     }
 }
 
-/// The lowest and highest point in every column of pixels.
-fn columns_of(points: impl Iterator<Item = Pos2>, column: f32) -> Vec<(f32, Rangef)> {
+/// The lowest and highest of the points that share a column.
+fn spans(points: impl Iterator<Item = Pos2>) -> Vec<(f32, Rangef)> {
     let mut columns: Vec<(f32, Rangef)> = Vec::new();
-    let mut current = f32::NAN;
     for point in points {
-        let index = (point.x / column).floor();
         match columns.last_mut() {
-            Some((_, span)) if index == current => {
+            Some((x, span)) if *x == point.x => {
                 *span = Rangef::new(span.min.min(point.y), span.max.max(point.y));
             }
-            _ => columns.push(((index + 0.5) * column, Rangef::point(point.y))),
+            _ => columns.push((point.x, Rangef::point(point.y))),
         }
-        current = index;
     }
     columns
 }
@@ -183,14 +193,8 @@ fn push_fill(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], column: f32) {
 }
 
 /// Fills the space between the lowest and the highest point of every column and outlines it.
-fn push_range(
-    shapes: &mut Vec<Shape>,
-    points: impl Iterator<Item = Pos2>,
-    column: f32,
-    stroke: Stroke,
-) {
-    let columns = columns_of(points, column);
-    push_fill(shapes, &columns, f32::INFINITY);
+fn push_range(shapes: &mut Vec<Shape>, columns: &[(f32, Rangef)], stroke: Stroke) {
+    push_fill(shapes, columns, f32::INFINITY);
     for edge in [|span: Rangef| span.min, |span: Rangef| span.max] {
         let edge = columns.iter().map(|&(x, span)| pos2(x, edge(span)));
         shapes.push(Shape::line(edge.collect(), stroke));
@@ -215,7 +219,7 @@ impl ValueAxis {
         };
         let headroom = f64::from(24.0 / pixels.span().max(48.0)) * span.max(margin);
         let (min, max) = (low - margin, high + margin + headroom);
-        let rows = f64::from((pixels.span() / 30.0).max(1.0));
+        let rows = f64::from((pixels.span() / 24.0).max(1.0));
         Self {
             min,
             max,

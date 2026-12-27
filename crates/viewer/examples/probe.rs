@@ -367,7 +367,7 @@ fn screenshots(
             shoot("million-zoomed"),
         ]);
     }
-    steps.push(Step::Close);
+    steps.extend([Step::Settle(8), Step::Close]);
     steps
 }
 

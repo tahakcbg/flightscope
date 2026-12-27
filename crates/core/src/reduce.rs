@@ -172,6 +172,14 @@ impl TimeWindow {
         start..flight.log().count_through(self.end_ms).max(start)
     }
 
+    /// The column a time falls into when the window is divided the way `Trace` divides it.
+    pub fn column_of(&self, time_ms: i64, columns: usize) -> usize {
+        let span = u128::from(self.span_ms()) + 1;
+        let through = u128::from(time_ms.abs_diff(self.start_ms)) + 1;
+        let column = (through * columns as u128).div_ceil(span) - 1;
+        (column as usize).min(columns.saturating_sub(1))
+    }
+
     fn column_end(&self, column: usize, columns: usize) -> i64 {
         let span = u128::from(self.span_ms()) + 1;
         let offset = span * (column as u128 + 1) / columns as u128;

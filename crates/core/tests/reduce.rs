@@ -108,6 +108,10 @@ proptest! {
                 offset >= span * column / columns as i128
                     && offset < span * (column + 1) / columns as i128
             };
+            for &i in &visible {
+                let found = window.column_of(flight.log().times()[i], columns) as i128;
+                prop_assert_eq!(found == column, in_column(i));
+            }
             let members = || visible.iter().copied().filter(|&i| in_column(i));
             let drawn_members = || members().filter(|&i| drawn.contains(&(i as u32)));
             let lowest = members().map(|i| values[i]).reduce(f64::min);
