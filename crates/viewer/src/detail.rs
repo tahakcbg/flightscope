@@ -599,6 +599,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shortcut_between_places_seen_before_is_still_drawn() {
+        let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+            .map(|(east, north)| Vec3::new(east, north, 0.0));
+        let mut points: Vec<Vec3> = (0..12_800)
+            .map(|sample| {
+                let side = sample / 100 % 4;
+                let share = (sample % 100) as f32 / 100.0;
+                corners[side].lerp(corners[(side + 1) % 4], share)
+            })
+            .collect();
+        points.extend([corners[0], corners[2]]);
+        let shortcut = points.len() - 2;
+        let levels = Path::new(points, |_| true).lines();
+        assert!(levels.len() > 1);
+        for level in levels {
+            assert!(
+                level
+                    .vertices
+                    .iter()
+                    .any(|vertex| { vertex[3] == (shortcut as u32) << 1 | 1 })
+            );
+        }
+    }
+
+    #[test]
     fn short_and_broken_routes_need_no_levels() {
         assert!(circling(100, 0.0).lines().is_empty());
         let broken = Path::new(vec![Vec3::ZERO; 5_000], |_| false);
