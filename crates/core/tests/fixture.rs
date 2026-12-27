@@ -41,7 +41,8 @@ fn gaps_match_the_supplied_intervals() {
     let expected = expected();
     let flight = sample_flight();
     let gaps = expected["gaps"].as_array().unwrap();
-    assert_eq!(flight.nominal_interval_ms(), Some(100));
+    assert_eq!(flight.median_interval_ms(), Some(100));
+    assert_eq!(flight.regular_interval_ms(), Some(100));
     assert_eq!(flight.gap_count(), gaps.len());
     for (ordinal, expected) in gaps.iter().enumerate() {
         let gap = flight.gap(ordinal).unwrap();

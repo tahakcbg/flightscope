@@ -2,6 +2,11 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::log::{FlightLog, Sample};
+use crate::parallel;
+
+const SCAN_ROWS: usize = 1 << 16;
+const SHORT_INTERVALS: usize = 4096;
+const MIN_REGULAR_INTERVALS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GapThreshold(NonZeroU64);
@@ -66,24 +71,20 @@ pub struct Flight {
     log: Arc<FlightLog>,
     threshold: GapThreshold,
     gap_lefts: Vec<u32>,
-    nominal_interval_ms: Option<u64>,
+    median_interval_ms: Option<u64>,
+    regular_interval_ms: Option<u64>,
 }
 
 impl Flight {
     pub fn new(log: Arc<FlightLog>, threshold: GapThreshold) -> Self {
-        let times = log.times();
-        let gap_lefts = times
-            .windows(2)
-            .enumerate()
-            .filter(|(_, pair)| pair[0].abs_diff(pair[1]) > threshold.as_millis())
-            .map(|(left, _)| left as u32)
-            .collect();
-        let nominal_interval_ms = median_interval(times);
+        let intervals = Intervals::of(log.times(), threshold);
+        let connected = intervals.count - intervals.gap_lefts.len();
         Self {
+            median_interval_ms: intervals.nth(intervals.count / 2),
+            regular_interval_ms: intervals.regular(connected),
+            gap_lefts: intervals.gap_lefts,
             log,
             threshold,
-            gap_lefts,
-            nominal_interval_ms,
         }
     }
 
@@ -95,8 +96,14 @@ impl Flight {
         self.threshold
     }
 
-    pub fn nominal_interval_ms(&self) -> Option<u64> {
-        self.nominal_interval_ms
+    /// The median over all intervals, gaps included. An even count takes the upper middle one.
+    pub fn median_interval_ms(&self) -> Option<u64> {
+        self.median_interval_ms
+    }
+
+    /// The median connected interval, if the middle three quarters lie within 25% of it.
+    pub fn regular_interval_ms(&self) -> Option<u64> {
+        self.regular_interval_ms
     }
 
     pub fn gap_count(&self) -> usize {
@@ -118,7 +125,7 @@ impl Flight {
     }
 
     pub fn missing_samples(&self, gap: &Gap) -> Option<u64> {
-        let nominal = self.nominal_interval_ms?;
+        let nominal = self.regular_interval_ms?;
         let duration = gap.duration_ms();
         let intervals = duration / nominal + u64::from(duration % nominal >= nominal.div_ceil(2));
         Some(intervals.saturating_sub(1))
@@ -196,27 +203,100 @@ impl Flight {
     }
 }
 
-fn median_interval(times: &[i64]) -> Option<u64> {
-    let mut intervals: Vec<u64> = times
-        .windows(2)
-        .map(|pair| pair[0].abs_diff(pair[1]))
-        .collect();
-    if intervals.is_empty() {
-        return None;
+struct Intervals<'a> {
+    times: &'a [i64],
+    count: usize,
+    gap_lefts: Vec<u32>,
+    short: Vec<usize>,
+}
+
+impl<'a> Intervals<'a> {
+    fn of(times: &'a [i64], threshold: GapThreshold) -> Self {
+        let count = times.len().saturating_sub(1);
+        let starts = (0..count).step_by(SCAN_ROWS).collect();
+        let parts = parallel::map(
+            starts,
+            || (),
+            |(), start| {
+                let mut gap_lefts = Vec::new();
+                let mut short = vec![0; SHORT_INTERVALS];
+                let end = times.len().min(start + SCAN_ROWS + 1);
+                for (left, pair) in (start as u32..).zip(times[start..end].windows(2)) {
+                    let interval = pair[0].abs_diff(pair[1]);
+                    if interval > threshold.as_millis() {
+                        gap_lefts.push(left);
+                    }
+                    if let Some(count) = short.get_mut(interval as usize) {
+                        *count += 1;
+                    }
+                }
+                (gap_lefts, short)
+            },
+        );
+        let mut intervals = Self {
+            times,
+            count,
+            gap_lefts: Vec::with_capacity(parts.iter().map(|(lefts, _)| lefts.len()).sum()),
+            short: vec![0; SHORT_INTERVALS],
+        };
+        for (gap_lefts, short) in parts {
+            intervals.gap_lefts.extend(gap_lefts);
+            for (total, count) in intervals.short.iter_mut().zip(short) {
+                *total += count;
+            }
+        }
+        intervals
     }
-    let middle = intervals.len() / 2;
-    Some(*intervals.select_nth_unstable(middle).1)
+
+    /// The interval that would be at `rank` if all of them were sorted.
+    fn nth(&self, rank: usize) -> Option<u64> {
+        if rank >= self.count {
+            return None;
+        }
+        let mut below = 0;
+        for (interval, &count) in self.short.iter().enumerate() {
+            below += count;
+            if rank < below {
+                return Some(interval as u64);
+            }
+        }
+        let mut long: Vec<u64> = self
+            .times
+            .windows(2)
+            .map(|pair| pair[0].abs_diff(pair[1]))
+            .filter(|&interval| interval >= SHORT_INTERVALS as u64)
+            .collect();
+        Some(*long.select_nth_unstable(rank - below).1)
+    }
+
+    fn regular(&self, connected: usize) -> Option<u64> {
+        if connected < MIN_REGULAR_INTERVALS {
+            return None;
+        }
+        let tail = connected / 8;
+        let median = self.nth(connected / 2)?;
+        let low = self.nth(tail)?;
+        let high = self.nth(connected - 1 - tail)?;
+        let tolerance = median / 4;
+        (median - low <= tolerance && high - median <= tolerance).then_some(median)
+    }
+}
+
+fn share_between(from_ms: i64, to_ms: i64, time_ms: i64) -> f64 {
+    from_ms.abs_diff(time_ms) as f64 / from_ms.abs_diff(to_ms) as f64
+}
+
+fn mix(from: f64, to: f64, share: f64) -> f64 {
+    from + (to - from) * share
 }
 
 fn interpolate(from: &Sample, to: &Sample, time_ms: i64) -> Sample {
-    let elapsed = from.time_ms.abs_diff(time_ms) as f64;
-    let fraction = elapsed / from.time_ms.abs_diff(to.time_ms) as f64;
-    let mix = |a: f64, b: f64| a + (b - a) * fraction;
+    let share = share_between(from.time_ms, to.time_ms, time_ms);
     Sample {
         time_ms,
-        east_m: mix(from.east_m, to.east_m),
-        north_m: mix(from.north_m, to.north_m),
-        altitude_m: mix(from.altitude_m, to.altitude_m),
-        speed_mps: mix(from.speed_mps, to.speed_mps),
+        east_m: mix(from.east_m, to.east_m, share),
+        north_m: mix(from.north_m, to.north_m, share),
+        altitude_m: mix(from.altitude_m, to.altitude_m, share),
+        speed_mps: mix(from.speed_mps, to.speed_mps, share),
     }
 }

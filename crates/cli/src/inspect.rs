@@ -31,7 +31,7 @@ pub fn json(flight: &Flight, times: &[i64]) -> Value {
         "final_newline_missing": report.unterminated,
         "first_ms": bounds.map(|(first, _)| first),
         "last_ms": bounds.map(|(_, last)| last),
-        "median_interval_ms": flight.nominal_interval_ms(),
+        "median_interval_ms": flight.median_interval_ms(),
         "gap_threshold_ms": flight.threshold().as_millis(),
         "gaps": gaps,
         "anomalies": anomalies,
@@ -110,7 +110,7 @@ pub fn text(flight: &Flight, times: &[i64], out: &mut impl Write) -> io::Result<
     if let Some((first, last)) = log.bounds() {
         writeln!(out, "Time range           {first} to {last} ms")?;
     }
-    if let Some(interval) = flight.nominal_interval_ms() {
+    if let Some(interval) = flight.median_interval_ms() {
         writeln!(out, "Median interval      {interval} ms")?;
     }
     writeln!(

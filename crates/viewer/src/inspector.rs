@@ -194,7 +194,7 @@ fn recording(ui: &mut Ui, session: &Session, threshold_draft: &mut u64, actions:
         "",
     )
     .show(ui);
-    if let Some(interval) = flight.nominal_interval_ms() {
+    if let Some(interval) = flight.median_interval_ms() {
         Field::new("Median interval", &format::count(interval), "ms").show(ui);
     }
     ui.horizontal(|ui| {

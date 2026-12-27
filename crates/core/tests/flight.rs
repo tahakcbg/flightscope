@@ -218,7 +218,7 @@ fn extreme_timestamps_do_not_overflow() {
     assert_eq!(gap.duration_ms(), u64::MAX);
     assert!(matches!(flight.locate(0), Reading::Gap { left: 0 }));
     assert_eq!(gap.midpoint_ms(), -1);
-    assert_eq!(flight.missing_samples(&gap), Some(0));
+    assert_eq!(flight.missing_samples(&gap), None);
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn an_empty_recording_answers_every_query_with_nothing() {
     let flight = flight(HEADER, 500);
     assert_eq!(flight.locate(0), Reading::Empty);
     assert_eq!(flight.estimate(0), Estimate::Unknown);
-    assert_eq!(flight.nominal_interval_ms(), None);
+    assert_eq!(flight.median_interval_ms(), None);
     assert_eq!(flight.next_gap(i64::MIN), None);
     assert_eq!(flight.previous_gap(i64::MAX), None);
     assert_eq!(flight.last_sample_at_or_before(0), None);
@@ -241,6 +241,51 @@ fn one_row_is_observed_only_at_its_own_time() {
     assert_eq!(flight.locate(43), Reading::AfterEnd);
     assert_eq!(flight.gap_count(), 0);
 }
+
+#[test]
+fn missing_samples_are_estimated_only_for_regular_recordings() {
+    let rows = |times: &[i64]| {
+        let rows: String = times
+            .iter()
+            .map(|time| format!("{time},0,0,0,0\n"))
+            .collect();
+        flight(&format!("{HEADER}{rows}"), 500)
+    };
+    let missing = |flight: &Flight| flight.missing_samples(&flight.gap(0).unwrap());
+
+    let steady: Vec<i64> = (0..10).chain(60..70).map(|step| step * 100).collect();
+    assert_eq!(missing(&rows(&steady)), Some(50));
+
+    let jittered: Vec<i64> = steady
+        .iter()
+        .map(|time| time + time / 100 % 3 * 8)
+        .collect();
+    assert!((45..=55).contains(&missing(&rows(&jittered)).unwrap()));
+
+    let slow: Vec<i64> = (0..20).map(|step| step * 1000).collect();
+    let slow = rows(&slow);
+    assert_eq!(slow.median_interval_ms(), Some(1000));
+    assert_eq!(missing(&slow), None);
+
+    let mixed: Vec<i64> = [0, 10, 400, 410, 800, 810, 1200, 1210, 1600, 1610, 9000].into();
+    assert_eq!(missing(&rows(&mixed)), None);
+}
+
+#[test]
+fn the_median_interval_takes_the_upper_middle_and_counts_gaps() {
+    let interval = |times: &str| {
+        let rows: String = times
+            .split(' ')
+            .map(|time| format!("{time},0,0,0,0\n"))
+            .collect();
+        flight(&format!("{HEADER}{rows}"), 500).median_interval_ms()
+    };
+    assert_eq!(interval("0 10 30"), Some(20));
+    assert_eq!(interval("0 10 30 9000000"), Some(20));
+    assert_eq!(interval("0 5000 11000 18000"), Some(6000));
+    assert_eq!(interval("0"), None);
+}
+
 proptest! {
     #[test]
     fn time_searches_match_a_count(
@@ -266,4 +311,21 @@ proptest! {
         }
     }
 
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4))]
+
+    #[test]
+    fn long_recordings_index_every_gap(gaps in prop::collection::btree_set(0usize..200_000, 0..40)) {
+        let mut csv = HEADER.to_owned();
+        let mut time = 0;
+        for row in 0..200_001 {
+            csv.push_str(&format!("{time},0,0,0,0\n"));
+            time += if gaps.contains(&row) { 501 } else { 100 };
+        }
+        let flight = flight(&csv, 500);
+        prop_assert!(flight.gap_lefts().iter().map(|&left| left as usize).eq(gaps));
+        prop_assert_eq!(flight.regular_interval_ms(), Some(100));
+    }
 }

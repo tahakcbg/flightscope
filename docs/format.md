@@ -28,7 +28,11 @@ A missing newline at the end of the file is reported, since it can mean that the
 
 ## Gaps and estimates
 
-An interval is a gap when it is strictly longer than the threshold, 500 ms by default. Both end samples stay valid. The estimated number of missing samples uses the median interval.
+An interval is a gap when it is strictly longer than the threshold, 500 ms by default. Both end samples stay valid.
+
+The median interval is a plain description of the file. It counts every interval, gaps included, and takes the upper middle one when their number is even.
+
+The number of samples missing from a gap is an estimate and assumes that the recorder kept its rate. It is given only when that is plausible: at least eight connected intervals, of which the middle three quarters lie within 25% of their median. Irregular recordings, and recordings where every interval is a gap, have no estimate.
 
 Between connected samples, values are linear estimates and are labelled as such. Inside a gap, before the first sample and after the last, there is no value.
 
