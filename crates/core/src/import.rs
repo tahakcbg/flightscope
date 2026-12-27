@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Seek};
 use std::iter;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -90,17 +90,17 @@ pub fn open(path: &Path, control: &JobControl) -> Result<FlightLog, ImportError>
         path: path.to_owned(),
         source,
     };
-    let file = File::open(path).map_err(failed)?;
+    let mut file = File::open(path).map_err(failed)?;
     let metadata = file.metadata().map_err(failed)?;
-    let parallel = if metadata.is_file() {
-        import_blocks(
+    let mut parallel = None;
+    if metadata.is_file() {
+        parallel = import_blocks(
             |buffer, offset| read_at(&file, buffer, offset),
             metadata.len(),
             control,
-        )?
-    } else {
-        None
-    };
+        )?;
+        file.rewind().map_err(failed)?;
+    }
     let mut log = match parallel {
         Some(log) => log,
         None => import(file, control)?,
@@ -183,10 +183,11 @@ pub fn import<R: Read>(mut reader: R, control: &JobControl) -> Result<FlightLog,
         if is_end {
             break;
         }
-        if has_header {
-            buffer.copy_within(complete..filled, 0);
-            filled -= complete;
+        if !has_header {
+            next_line += count_newlines(&buffer[..complete]);
         }
+        buffer.copy_within(complete..filled, 0);
+        filled -= complete;
     }
     if !has_header {
         return Err(ImportError::MissingHeader);
@@ -198,7 +199,7 @@ pub fn import<R: Read>(mut reader: R, control: &JobControl) -> Result<FlightLog,
 
 /// Reads a file of known length with one thread per core. Each block is read twice: once to
 /// count its lines, which fixes where its rows go, and once to parse them in place. Returns
-/// `None` when the layout is unusual enough to need the sequential reader.
+/// `None` when the layout is unusual or a read fails, which the sequential reader sorts out.
 fn import_blocks(
     read_at: impl Fn(&mut [u8], u64) -> io::Result<()> + Sync,
     length: u64,
@@ -206,7 +207,13 @@ fn import_blocks(
 ) -> Result<Option<FlightLog>, ImportError> {
     let mut head = vec![0; length.min(BLOCK as u64) as usize];
     let failed = |line| move |source| ImportError::Read { line, source };
-    read_at(&mut head, 0).map_err(failed(1))?;
+    if read_at(&mut head, 0).is_err() {
+        return Ok(None);
+    }
+    if (head.len() as u64) < length {
+        let complete = head.iter().rposition(|&byte| byte == b'\n');
+        head.truncate(complete.map_or(0, |newline| newline + 1));
+    }
     let Some(header) = Header::find(&head, 1)? else {
         return Ok(None);
     };
@@ -235,7 +242,9 @@ fn import_blocks(
     };
     let mut ends_with_newline = true;
     for (block, survey) in blocks.iter().zip(surveys) {
-        let survey = survey?.map_err(failed(region.first_line + region.lines))?;
+        let Ok(survey) = survey? else {
+            return Ok(None);
+        };
         ends_with_newline = survey.ends_with_newline;
         if let Some(newline) = survey.first_newline
             && block.start > region.bytes.start
@@ -318,7 +327,7 @@ struct Header {
 
 impl Header {
     fn find(text: &[u8], first_line: u64) -> Result<Option<Self>, ImportError> {
-        let mut start = if text.starts_with(BYTE_ORDER_MARK) {
+        let mut start = if first_line == 1 && text.starts_with(BYTE_ORDER_MARK) {
             BYTE_ORDER_MARK.len()
         } else {
             0
@@ -583,5 +592,26 @@ mod tests {
             &JobControl::default(),
         );
         assert!(matches!(result, Err(ImportError::Changed)));
+    }
+
+    #[test]
+    fn a_failed_read_is_left_to_the_reader_that_reports_the_first_problem() {
+        let text = format!(
+            "{}\nbad\n{}",
+            HEADER.join(","),
+            "1,1,1,1,1\n".repeat(60_000)
+        );
+        let result = import_blocks(
+            |buffer, offset| {
+                if offset > 0 && offset + buffer.len() as u64 == text.len() as u64 {
+                    return Err(io::Error::other("bad sector"));
+                }
+                buffer.copy_from_slice(&text.as_bytes()[offset as usize..][..buffer.len()]);
+                Ok(())
+            },
+            text.len() as u64,
+            &JobControl::default(),
+        );
+        assert!(matches!(result, Ok(None)));
     }
 }

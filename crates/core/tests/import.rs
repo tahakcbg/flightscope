@@ -132,6 +132,16 @@ fn line_numbers_survive_line_endings_and_blank_lines() {
 }
 
 #[test]
+fn a_header_after_any_number_of_blank_lines_is_found() {
+    for blank in [1, 262_100, 262_120, 262_144, 600_000] {
+        let text = format!("{}{HEADER}5,1,2,3,4\n", "\n".repeat(blank));
+        for log in both(text.as_bytes()) {
+            assert_eq!(lines(&log.unwrap()), [blank as u32 + 2]);
+        }
+    }
+}
+
+#[test]
 fn a_time_with_a_decimal_point_is_rejected_on_every_line() {
     for time in ["1000.", "-5.", "1000.0"] {
         for before in ["", "0,1,2,3,4\n"] {
