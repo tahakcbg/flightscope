@@ -1,86 +1,126 @@
 # Measured performance
 
+"Before" is commit `5b093d5`, the last one before this work. "Now" is the current code. Both were built the same way and measured on the same day with the same files.
+
 ## Conditions
 
 | | |
 | --- | --- |
 | Machine | MacBook Pro Mac16,8, Apple M4 Pro, 14 cores, 24 GB, on mains power |
 | System | macOS 27.3, Metal, Rust 1.100.0, `--release` with thin LTO |
-| Data | 1,000,052 rows, 41,658,018 bytes, 1,000,051 unique samples, 1 gap |
+| Main file | 1,000,052 rows, 41,658,018 bytes, 1,000,051 unique samples, 1 gap |
 | File cache | Warm. The file was read before each run |
-| Date | 26 December 2026 |
+| Date | 27 December 2026 |
 
-The machine was in normal use, not isolated. The data repeats one synthetic lap, which is smooth and easy to predict. Noisy or irregular logs will reduce less.
+The machine was in normal use with other programs open, not isolated. Single results vary by a tenth or so between runs.
 
-## Results
+## One million samples
 
-| Measurement | n | p50 | p95 | max |
-| --- | --- | --- | --- | --- |
-| Parse and sort | 10 | 95.3 ms | 100.2 ms | 100.2 ms |
-| Build gap index | 10 | 1.19 ms | 1.66 ms | 1.66 ms |
-| Build one extrema pyramid | 10 | 2.25 ms | 2.29 ms | 2.29 ms |
-| Load everything the viewer needs | 10 | 108 ms | 120 ms | 120 ms |
-| Seek, random time | 100,000 | 167 ns | 500 ns | 8.75 µs |
-| Reduce a plot to 1,500 px | 2,000 | 0.40 ms | 0.68 ms | 23.9 ms |
-| Pick the route under the pointer | 300 | 0.87 ms | 1.77 ms | 1.98 ms |
+| Measurement | n | Before p50 | Now p50 | Now p95 | Change |
+| --- | --- | --- | --- | --- | --- |
+| Parse and sort | 20 | 92 ms | 4.7 ms | 4.8 ms | 20x |
+| Build the gap index | 20 | 1.9 ms | 160 µs | 191 µs | 12x |
+| Build one extrema pyramid | 20 | 2.0 ms | 203 µs | 221 µs | 9.7x |
+| Build the route and its levels | 20 | 9.1 ms | 15 ms | 16 ms | 0.6x |
+| Load everything the viewer needs | 20 | 107 ms | 23 ms | 24 ms | 4.6x |
+| Apply a new gap threshold | 20 | 10 ms | 16 ms | 17 ms | 0.6x |
+| Export all samples to a file | 5 | 257 ms | 37 ms | 42 ms | 7.0x |
+| Seek, random time | 2,000 | 104 ns | 62 ns | 74 ns | 1.7x |
+| Reduce a full plot to 1,500 px | 2,000 | 311 µs | 119 µs | 123 µs | 2.6x |
+| Frame the camera | 1,000 | 1.3 ms | 83 ns | 84 ns | > 1,000x |
+| Pick, overview | 500 | 696 µs | 458 ns | 255 µs | > 1,000x |
+| Pick, zoomed 40x | 500 | 73 µs | 208 ns | 333 ns | 351x |
+| GPU, overview | 200 | 1.8 ms | 160 µs | 240 µs | 11x |
+| GPU, zoomed 40x | 200 | 3.8 ms | 280 µs | 414 µs | 14x |
 
-Seeking is a lookup only. The goal was a p95 under 2 ms.
-
-### Displayed frames
-
-Time between frames in the real window, playing at 1000x with vsync on. CPU time is what eframe reports for one frame and does not include the GPU.
-
-| Window | Work | n | Interval p50 | p95 | max | CPU p50 | CPU p95 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1920 x 1018 px, 1x, 79 Hz | playback | 900 | 12.66 ms | 12.83 ms | 25.25 ms | 1.19 ms | 1.36 ms |
-| 3840 x 1702 px, 2x, 120 Hz | playback | 1,200 | 8.33 ms | 12.54 ms | 15.88 ms | 2.29 ms | 3.06 ms |
-| 3840 x 1702 px, 2x, 120 Hz | playback and orbit | 1,200 | 8.33 ms | 12.52 ms | 16.45 ms | 2.43 ms | 3.07 ms |
-| 3840 x 1702 px, 2x, 120 Hz | 20 imports | 267 | 8.39 ms | 16.86 ms | 22.23 ms | 1.68 ms | 2.04 ms |
-
-The goal was a playback p95 under 16.7 ms at 1920 x 1080. The menu bar and title bar limited the window to 1920 x 1018, so the exact size was not measured. The 3840 x 1702 window has three times the pixels of 1920 x 1080 and meets the goal. On both displays the median is the refresh interval, so vsync sets the pace and not the application.
+A seek is timed in batches of 256. The GPU times run from submission until the GPU has finished, for a 1616 x 640 px view with 4 samples per pixel. An empty view takes about 170 µs in the same test, so the overview is now as fast as the test can show. Before, the whole route was searched for every pick and every camera reset.
 
 ![One million samples, with each pixel column showing its lowest and highest value](images/million.png)
 
-### GPU
+## What the data changes
 
-Time from submission until the GPU has finished, for a 1616 x 640 px view with 4 samples per pixel. This is wall time and includes the wait.
+The main file repeats one smooth lap, which suits the simplified levels. Other shapes gain less, and some lose.
 
-| View | Points drawn | n | p50 | p95 | max |
-| --- | --- | --- | --- | --- | --- |
-| Overview | 278,905 | 300 | 1.82 ms | 2.59 ms | 3.66 ms |
-| Zoomed 40x | 1,000,051 | 300 | 3.71 ms | 4.02 ms | 5.70 ms |
+| Data, 1 million rows unless stated | Load | New threshold | Export | GPU overview |
+| --- | --- | --- | --- | --- |
+| repeated lap, 1 gap | 107 ms → 23 ms | 10 ms → 16 ms | 257 ms → 37 ms | 1.8 ms → 160 µs |
+| loops at a fixed rate | 114 ms → 51 ms | 23 ms → 41 ms | 248 ms → 37 ms | 5.5 ms → 2.8 ms |
+| loops at an uneven rate | 115 ms → 50 ms | 23 ms → 45 ms | 248 ms → 39 ms | 5.9 ms → 3.4 ms |
+| every fifth interval is a gap | 114 ms → 47 ms | 23 ms → 37 ms | 251 ms → 36 ms | 35 ms → 13 ms |
+| only isolated samples | 110 ms → 16 ms | 17 ms → 8.8 ms | 258 ms → 39 ms | 200 ms → 15 ms |
+| random walk | 124 ms → 26 ms | 29 ms → 21 ms | 257 ms → 41 ms | 2.3 ms → 2.4 ms |
+| repeated and conflicting times | 100 ms → 44 ms | 6.4 ms → 35 ms | 88 ms → 18 ms | 2.1 ms → 2.2 ms |
+| rows out of order | 118 ms → 58 ms | 22 ms → 42 ms | 249 ms → 38 ms | 5.3 ms → 2.9 ms |
+| extreme values | 154 ms → 40 ms | 16 ms → 16 ms | 329 ms → 46 ms | 87 ms → 25 ms |
+| loops, 10 million | 1.24 s → 574 ms | 255 ms → 521 ms | 2.67 s → 445 ms | 56 ms → 12 ms |
+| random walk, 10 million | 1.25 s → 185 ms | 260 ms → 154 ms | 2.62 s → 530 ms | 7.3 ms → 7.5 ms |
 
-### Memory and idle
+What got slower, or did not get faster:
 
-| Measurement | Result |
-| --- | --- |
-| Command line, peak footprint | 76.4 MB |
-| Viewer during playback, footprint | 500 MB, of which 271 MB is graphics memory |
-| Viewer, sample flight, footprint | 84 MB |
-| Peak after 30, 100 and 300 imports | 787, 839 and 877 MB |
-| Frames drawn in 20 s of idling | 1 |
+- **A new gap threshold** takes up to twice as long on loops and five times as long on repeated times, because it now builds levels that hide repeated stretches. It runs on a worker thread and the window keeps its frame rate meanwhile.
+- **Building the route** alone is slower for the same reason. Loading as a whole is faster, because parsing saves more.
+- **Drawing a random walk** in the overview takes as long as before. Nothing in it repeats or lies on a line, so there is little to leave out.
+- **Picking** in the overview has a p95 of 255 µs against a median of 458 ns, since a pointer beside the route has to rule out more of it. On extreme values, picking while zoomed in went from 4.6 to 9.9 ms.
+- **Isolated samples** in the overview still take 15 ms of GPU time for one million and 43 ms for five million, so the largest of these logs do not reach 60 frames per second while the camera moves.
 
-The peak covers two complete recordings, because the old one stays open during an import. It levels off as imports repeat. Sampled every two seconds over 100 imports, the footprint went from 671 to 593 MB and did not climb.
+## Cancelling
 
-## Level of detail
+Time from the request until the worker has stopped, at 40 moments spread over the work. Runs that ended first are left out. The window does not wait for this.
 
-The first version always drew every sample. On this data that took 5.27 ms of GPU time at p50, and memory during playback was 1,054 MB, mostly geometry that the GPU stores per tile. With reduced levels the same view takes 1.82 ms and 500 MB, and playback p95 at 79 Hz went from 15.16 to 12.83 ms. Building the route and its levels takes about 7 ms of the load time. The older figures come from a build that was not committed.
+| Cancelled work | Repeated lap | Loops, 1 million | Loops, 10 million |
+| --- | --- | --- | --- |
+| Load | 677 µs, max 2.6 ms | 11 ms, max 20 ms | 49 ms, max 88 ms |
+| New threshold | 1.8 ms, max 2.9 ms | 11 ms, max 18 ms | 62 ms, max 100 ms |
+| Export | 3.2 ms, max 16 ms | 3.3 ms, max 17 ms | 6.2 ms, max 58 ms |
+
+## Displayed frames
+
+Time between frames in the real window with vsync on, playing one million samples at 1000x. CPU time is what eframe reports for one frame and does not include the GPU.
+
+| Window | Work | n | Interval p50 | p95 | max | CPU p50 | CPU p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1920 x 1018 px, 1x, 79 Hz | playback, before | 600 | 12.66 ms | 14.30 ms | 19.28 ms | 2.81 ms | 4.38 ms |
+| 1920 x 1018 px, 1x, 79 Hz | playback | 600 | 12.68 ms | 14.27 ms | 22.27 ms | 3.06 ms | 4.55 ms |
+| 1920 x 1018 px, 1x, 79 Hz | playback and orbit | 600 | 12.64 ms | 14.12 ms | 17.07 ms | 3.07 ms | 4.55 ms |
+| 1920 x 1018 px, 1x, 79 Hz | playback, a new threshold every frame | 600 | 12.66 ms | 13.10 ms | 20.85 ms | 1.42 ms | 8.34 ms |
+| 3024 x 1702 px, 2x, 120 Hz | playback, before | 600 | 8.38 ms | 13.73 ms | 24.47 ms | 1.88 ms | 3.40 ms |
+| 3024 x 1702 px, 2x, 120 Hz | playback | 600 | 8.34 ms | 12.52 ms | 24.89 ms | 2.60 ms | 3.97 ms |
+| 3024 x 1702 px, 2x, 120 Hz | playback and orbit | 600 | 8.35 ms | 12.34 ms | 20.12 ms | 2.66 ms | 3.83 ms |
+
+The display sets the pace before and after, so frames are not faster. CPU time per frame did not improve either. Most of it is spent by egui on text and shapes. What the work above buys is that larger and less regular logs keep the same pace.
+
+A file is on screen 166 to 286 ms after the program starts, and 39 ms after it is opened in a running window (p50 of 20, p95 52 ms). In 10 s of idling the window drew no frames and used 0.01 s of processor time.
+
+**Known problem.** While the probe resizes the window from code, macOS sometimes hands out no drawable for a second at a time, and the window freezes for that long. It comes in episodes. The earlier version and an empty eframe window do the same, so the cause is outside this code, but it is not understood and not fixed.
+
+## Memory
+
+| Peak footprint | Before | Now |
+| --- | --- | --- |
+| Command line, `inspect` | 76 MB | 58 MB |
+| Command line, `inspect --json`, one million isolated samples | 1,560 MB | 64 MB |
+| Viewer, main file, 1 and 20 imports | 512 and 765 MB | 482 and 629 MB |
+| Viewer, loops, 1 and 20 imports | 839 and 1,558 MB | 630 and 812 MB |
+| Viewer, isolated samples, 1 and 20 imports | 1,057 and 2,292 MB | 516 and 691 MB |
+
+The peak covers two complete recordings, because the old one stays open during an import.
 
 ## Repeat it
 
 ```sh
 mkdir -p data
 python3 fixtures/generate.py data/million.csv --samples 1000100
-cargo build --locked --release --workspace --examples
+cargo build --locked --release --workspace --examples --bins
+target/release/examples/synth regular 1000000 1 data/regular.csv
 target/release/examples/measure data/million.csv
-target/release/examples/scene_cost data/million.csv
-target/release/examples/probe playback data/million.csv --frames 1200
-target/release/examples/probe playback data/million.csv --frames 1200 --orbit
+target/release/examples/scene_cost data/million.csv --repeats 20
+target/release/examples/probe frames data/million.csv --frames 600
 target/release/examples/probe loading data/million.csv --repeats 20
-target/release/examples/probe idle --seconds 20
+target/release/examples/probe start data/million.csv
+target/release/examples/probe idle --seconds 10
 cargo bench -p flightscope-core
 ```
 
-The generator leaves out 49 samples and repeats one, so 1,000,100 gives 1,000,052 rows. Keep the probe window visible: a hidden window draws no frames. On macOS, `footprint <pid>` and `/usr/bin/time -l` report memory.
+The generator leaves out 49 samples and repeats one, so 1,000,100 gives 1,000,052 rows. Keep the probe window visible: a hidden window draws no frames. On macOS, `/usr/bin/time -l` reports the peak footprint.
 
-`scene_cost` discards 30 warm-up frames. `probe` starts after 30 settled frames. `measure` has no warm-up and includes the first pass.
+`scene_cost` discards 30 warm-up frames. `probe frames`, `loading` and `idle` start after 60 settled frames. `measure` has no warm-up and includes the first pass.

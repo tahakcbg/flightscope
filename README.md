@@ -38,11 +38,13 @@ cargo run --release -p flightscope-cli -- export flight.csv --from 18000 --to 27
 
 ## Limits
 
-- Tested on one machine: an Apple M4 Pro with macOS 27.3. The code compiles for Linux and Windows, but has not been run there.
+- Used on one machine: an Apple M4 Pro with macOS 27.3. On Linux the tests pass and the window opens, but only in an Ubuntu 24.04 ARM container with a virtual display and a software GPU. For Windows the code is only type-checked.
 - One vehicle and one file at a time. The whole log is held in memory.
 - Coordinates are local metres. There is no map, geodetic conversion or live connection.
 - Coordinates beyond ±1e9 and files beyond 4,294,967,295 lines are rejected.
-- The 3D view needs the route to fit in one GPU buffer, 16 bytes per sample. Beyond that it shows a message and the plots keep working.
+- The 3D view needs about 16 to 30 bytes of graphics memory per sample. If that is not available it shows a message and the plots keep working.
+- A file must not change while it is being read. Most changes are reported, but one that keeps the same number of lines can go unnoticed.
+- A program that is killed during an export leaves a `.flightscope-*.partial` file behind.
 - There is no signed installer.
 
 ## Documents
