@@ -79,7 +79,7 @@ fn reading(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
             let last = flight.log().sample(left);
             let age = format::duration(last.time_ms.abs_diff(cursor));
             Field::new("Recorded at", &clock(last.time_ms), "").show(ui);
-            Field::new("Age at cursor", age.trim_end_matches(" s"), "s").show(ui);
+            Field::new("Age at cursor", &age, "").show(ui);
             sample_fields(ui, Some(&last), theme::TEXT);
             ui.add_space(theme::SPACE_2);
             ui.horizontal(|ui| {

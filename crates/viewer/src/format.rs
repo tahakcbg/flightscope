@@ -57,12 +57,50 @@ fn write_millis(text: &mut String, ms: u64) {
     let _ = write!(text, ".{:03}", ms % SECOND);
 }
 
+/// A length of time with its units, exact below an hour, to the second below a day and to the
+/// minute above.
 pub fn duration(ms: u64) -> String {
-    if ms < MINUTE {
-        format!("{}.{:03} s", ms / SECOND, ms % SECOND)
+    let (days, hours) = (ms / DAY, ms % DAY / HOUR);
+    let (minutes, seconds) = (ms % HOUR / MINUTE, ms % MINUTE / SECOND);
+    let millis = ms % SECOND;
+    if days > 0 {
+        format!("{days} d {hours} h {minutes} min")
+    } else if hours > 0 {
+        format!("{hours} h {minutes} min {seconds} s")
+    } else if minutes > 0 {
+        format!("{minutes} min {seconds}.{millis:03} s")
     } else {
-        clock(ms)
+        format!("{seconds}.{millis:03} s")
     }
+}
+
+/// Reads what `clock` writes, or a number of seconds.
+pub fn parse_clock(text: &str) -> Option<u64> {
+    let number = |digits: &str| -> Option<u64> {
+        let is_plain = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+        is_plain.then(|| digits.parse().ok()).flatten()
+    };
+    let (days, rest) = match text.trim().split_once('d') {
+        Some((days, rest)) => (number(days.trim())?, rest.trim()),
+        None => (0, text.trim()),
+    };
+    let mut total = days.checked_mul(DAY)?;
+    if rest.is_empty() {
+        return (days > 0).then_some(total);
+    }
+    let (whole, fraction) = rest.split_once('.').unwrap_or((rest, "0"));
+    let mut unit = SECOND;
+    for (place, part) in whole.rsplit(':').enumerate() {
+        if place > 2 {
+            return None;
+        }
+        total = total.checked_add(number(part)?.checked_mul(unit)?)?;
+        unit *= 60;
+    }
+    let millis = number(fraction)
+        .filter(|_| fraction.len() <= 3)?
+        .checked_mul(10_u64.pow(3 - fraction.len() as u32))?;
+    total.checked_add(millis)
 }
 
 pub fn time_tick(ms: u64, step: u64) -> String {
@@ -163,8 +201,47 @@ mod tests {
         assert_eq!(clock(3_723_004), "1:02:03.004");
         assert_eq!(clock(90_061_000), "1d 01:01:01.000");
         assert_eq!(duration(5_000), "5.000 s");
-        assert_eq!(duration(61_000), "01:01.000");
         assert_eq!(clock(u64::MAX), "213503982334d 14:25:51.615");
+    }
+
+    #[test]
+    fn durations_name_their_units_at_every_length() {
+        assert_eq!(duration(59_999), "59.999 s");
+        assert_eq!(duration(60_000), "1 min 0.000 s");
+        assert_eq!(duration(61_250), "1 min 1.250 s");
+        assert_eq!(duration(3_723_004), "1 h 2 min 3 s");
+        assert_eq!(duration(90_061_000), "1 d 1 h 1 min");
+        assert_eq!(duration(u64::MAX), "213503982334 d 14 h 25 min");
+    }
+
+    #[test]
+    fn typed_times_mean_what_the_clock_shows() {
+        for ms in [0, 5, 22_500, 3_723_004, 90_061_000, u64::MAX] {
+            assert_eq!(parse_clock(&clock(ms)), Some(ms));
+        }
+        for (text, ms) in [
+            ("22.5", 22_500),
+            (" 75 ", 75_000),
+            ("1:15.25", 75_250),
+            ("2d", 2 * DAY),
+            ("1d 90", DAY + 90_000),
+        ] {
+            assert_eq!(parse_clock(text), Some(ms), "{text}");
+        }
+        for text in [
+            "",
+            "d",
+            "abc",
+            "-5",
+            "1:2:3:4",
+            "1.",
+            "1.2345",
+            ":5",
+            "+3",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_clock(text), None, "{text}");
+        }
     }
 
     #[test]
