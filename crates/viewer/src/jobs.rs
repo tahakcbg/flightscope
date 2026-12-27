@@ -31,11 +31,10 @@ impl<T: Send + 'static> Job<T> {
         let worker = thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
-                let repaint = repaint;
+                let _repaint = repaint;
+                let sender = sender;
                 let outcome = work(&worker_control);
                 let _ = sender.send(outcome);
-                drop(sender);
-                drop(repaint);
             })?;
         Ok(Self {
             control,
@@ -277,6 +276,28 @@ mod tests {
         })
         .unwrap();
         assert_eq!(wait(&job), None);
+    }
+
+    #[test]
+    fn the_window_is_woken_after_a_crash_can_be_seen() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Mutex::new(None::<Job<()>>));
+        let (seen, woken) = channel();
+        let watched = Arc::clone(&shared);
+        ctx.set_request_repaint_callback(move |_| {
+            let job = watched.lock().unwrap();
+            let is_crashed = matches!(job.as_ref().unwrap().poll(), Progress::Crashed);
+            let _ = seen.send(is_crashed);
+        });
+        let (start, started) = channel::<()>();
+        let job = Job::spawn(&ctx, "panics", move |_| {
+            let _ = started.recv();
+            std::panic::resume_unwind(Box::new("deliberate"));
+        })
+        .unwrap();
+        *shared.lock().unwrap() = Some(job);
+        start.send(()).unwrap();
+        assert!(woken.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 
     #[test]
