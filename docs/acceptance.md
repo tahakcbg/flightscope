@@ -34,7 +34,7 @@ Tests are named by file and function. `core`, `cli` and `viewer` are the folders
 | Repeated laps are drawn once, a new shortcut between them stays | `viewer/src/detail.rs` repeated_laps_are_drawn_once, a_shortcut_between_places_seen_before_is_still_drawn |
 | The flown part ends at the aircraft, not at a sample | `viewer/tests/gpu.rs` the_flown_part_ends_at_the_aircraft_between_two_samples (GPU) |
 | The overview marks samples only where there are some | `viewer/src/timeline.rs` only_places_with_samples_look_recorded; `core/tests/reduce.rs` wide_gaps_around_a_lone_sample_keep_their_own_bands |
-| Labels never overlap, keep off the route if they can, and stand still during playback | `viewer/src/labels.rs` labels_never_overlap_or_leave_the_view, a_label_keeps_off_the_route_if_it_can, a_leader_goes_around_other_labels; `viewer/tests/ui.rs` labels_stand_still_while_the_aircraft_passes (GPU) |
+| Labels never overlap, keep off the route if they can, stand still during playback, and step aside for the aircraft | `viewer/src/labels.rs` labels_never_overlap_or_leave_the_view, a_label_keeps_off_the_route_if_it_can, a_leader_goes_around_other_labels; `viewer/tests/ui.rs` labels_stand_still_while_the_aircraft_passes, the_aircraft_and_its_ground_mark_never_cover_a_label (GPU) |
 | A selected interval stands out, also where laps repeat | `viewer/tests/ui.rs` an_interval_stands_out_in_the_view_and_ends_where_it_ends (GPU) |
 | Colours follow altitude and speed, or are refused | `viewer/tests/ui.rs` colours_follow_the_recorded_values (GPU), speed_colours_give_way_when_nothing_is_connected |
 | Estimated and derived numbers say what they are | `viewer/tests/ui.rs` estimated_numbers_say_so_and_derived_ones_say_where_they_come_from |

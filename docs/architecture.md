@@ -62,6 +62,8 @@ If there are more than 48 gaps and they make up more than half of all intervals,
 
 The scene is drawn to its own multisampled target with a depth buffer, then shown as an egui image. It is redrawn only when the recording, gap threshold, camera, size, colours or interval change, or when the aircraft moves by a quarter of a pixel.
 
+Labels are drawn by egui on top. Each takes the free place around its point that hides the least of the route, its shadow and other labels. The choice depends on the camera alone, so labels stand still during playback. One that the aircraft or its ground mark reaches moves aside until it has passed.
+
 Picking runs on the CPU and always returns a recorded sample. Where laps coincide it finds the one that is drawn, which is the earliest. The camera is framed from an outline of the route that is kept from the import, so resizing does not visit the samples.
 
 Loss of the window surface is handled by egui-wgpu, which reconfigures or recreates it. Loss of the GPU device itself is not recovered and needs a restart.

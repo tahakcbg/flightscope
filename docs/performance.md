@@ -109,20 +109,22 @@ The peak covers two complete recordings, because the old one stays open during a
 
 ## The current interface
 
-Measured on 28 December 2026 on the same machine, `758289a` against the current code.
+Measured on 28 December 2026 on the same machine. The rows for `758289a` come from an earlier run that day.
 
 | Displayed at 3840 x 1834 px, 120 Hz, one million samples | n | Interval p50 | p95 | CPU p50 | CPU p95 |
 | --- | --- | --- | --- | --- | --- |
 | Playback, `758289a` | 600 | 8.61 ms | 13.59 ms | 2.98 ms | 3.45 ms |
-| Playback | 600 | 8.31 ms | 10.98 ms | 2.28 ms | 3.66 ms |
+| Playback | 600 | 8.37 ms | 12.11 ms | 2.19 ms | 3.80 ms |
+| Playback at 1000x | 600 | 8.29 ms | 12.16 ms | 2.30 ms | 3.96 ms |
 | Playback and orbit, `758289a` | 600 | 8.51 ms | 13.06 ms | 2.86 ms | 3.27 ms |
-| Playback and orbit | 600 | 8.27 ms | 11.47 ms | 2.40 ms | 3.66 ms |
-| Playback and orbit, coloured by altitude | 600 | 8.32 ms | 11.17 ms | 2.33 ms | 3.57 ms |
-| Playback and orbit, coloured by speed | 600 | 8.38 ms | 11.25 ms | 2.19 ms | 3.62 ms |
-| Playback, zooming the plots | 600 | 8.29 ms | 11.04 ms | 2.59 ms | 3.68 ms |
-| Playback, pointer moving over a plot | 600 | 8.27 ms | 11.72 ms | 2.33 ms | 3.56 ms |
-| Dragging the time cursor | 600 | 8.31 ms | 11.10 ms | 2.30 ms | 3.58 ms |
-| Going from gap to gap | 600 | 8.39 ms | 11.56 ms | 2.37 ms | 3.83 ms |
+| Playback and orbit | 600 | 8.32 ms | 11.43 ms | 2.34 ms | 4.11 ms |
+| Playback and orbit, coloured by altitude | 600 | 8.33 ms | 12.98 ms | 2.31 ms | 3.96 ms |
+| Playback and orbit, coloured by speed | 600 | 8.30 ms | 11.87 ms | 2.31 ms | 3.73 ms |
+| Playback, a new threshold every frame | 600 | 9.01 ms | 15.53 ms | 1.51 ms | 9.74 ms |
+| Playback, zooming the plots | 600 | 8.39 ms | 12.96 ms | 2.53 ms | 3.97 ms |
+| Playback, pointer moving over a plot | 600 | 8.32 ms | 13.72 ms | 2.29 ms | 3.53 ms |
+| Dragging the time cursor | 600 | 8.28 ms | 12.64 ms | 2.36 ms | 3.89 ms |
+| Going from gap to gap | 600 | 8.31 ms | 12.57 ms | 2.28 ms | 4.37 ms |
 
 The display still sets the pace. With ten million samples of loops the interval is about 27 ms, as before, because the GPU has that much to draw.
 
@@ -133,7 +135,7 @@ The display still sets the pace. With ten million samples of loops the interval 
 | Overview, coloured by speed | 3.0 ms | 4.3 ms | not offered |
 | First use of the interval outline | 2.1 ms | 4.1 ms | 2.3 ms |
 
-In four runs that alternated with `758289a`, loading, new thresholds and the overview of loops took the same time, and the overview of isolated samples went from 18.6 to 14.4 ms. Loading ten million samples into the open window went from 627 to 663 ms (p50). The peak footprint of the viewer was 722 MB for one million samples and 3.3 GB for ten million, 3% and 2% less than `758289a`. An idle window still draws no frames.
+In four runs that alternated with `758289a`, loading, new thresholds and the overview of loops took the same time, and the overview of isolated samples went from 18.6 to 14.4 ms. Loading ten million samples into the open window went from 627 to 663 ms (p50). The peak footprint of the viewer was 722 MB for one million samples and 3.3 GB for ten million, 3% and 2% less than `758289a`. An idle window drew no frames in four of five runs of 10 s, and three frames in the other, whose cause was not traced.
 
 Colouring by speed needs every sample. With ten million it took 50 ms a frame, so it is not offered above two million.
 
