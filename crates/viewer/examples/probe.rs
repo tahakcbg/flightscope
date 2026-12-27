@@ -255,7 +255,7 @@ fn tour() -> Vec<Step> {
         Step::Open(Source::Demo),
         Step::Loaded,
         hold(90),
-        Step::Play(16.0),
+        Step::Play(50.0),
         hold(180),
         Step::Move {
             frames: 240,

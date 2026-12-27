@@ -824,10 +824,16 @@ fn apply(session: &mut Session, action: Action) {
         Action::NextGap => flight.next_gap(cursor).map(|gap| gap.midpoint_ms()),
         Action::LastValid => match flight.locate(cursor) {
             Reading::Gap { left } => Some(times[left]),
+            Reading::Observed { index } if index > 0 && !flight.is_connected(index - 1) => {
+                Some(times[index - 1])
+            }
             _ => None,
         },
         Action::FirstRecovered => match flight.locate(cursor) {
             Reading::Gap { left } => Some(times[left + 1]),
+            Reading::Observed { index } if !flight.is_connected(index) => {
+                times.get(index + 1).copied()
+            }
             _ => None,
         },
         _ => None,

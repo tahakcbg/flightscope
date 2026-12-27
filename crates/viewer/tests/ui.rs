@@ -187,6 +187,20 @@ fn a_reviewer_finds_the_gap_and_the_first_recovered_sample() {
     assert_eq!(cursor(&app), 22_500);
     click(&mut app, "Last valid");
     assert_eq!(cursor(&app), 20_000);
+    for (key, expected) in [
+        (Key::L, 20_000),
+        (Key::R, 25_000),
+        (Key::R, 25_000),
+        (Key::L, 20_000),
+    ] {
+        press(&mut app, Modifiers::NONE, key);
+        assert_eq!(cursor(&app), expected, "{key:?}");
+    }
+    for (time_ms, key) in [(0, Key::L), (60_000, Key::R)] {
+        perform(&mut app, Action::Seek(time_ms));
+        press(&mut app, Modifiers::NONE, key);
+        assert_eq!(cursor(&app), time_ms);
+    }
 }
 
 #[test]
