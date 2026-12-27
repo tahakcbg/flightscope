@@ -113,6 +113,53 @@ impl FlightLog {
         Some((*self.times.first()?, *self.times.last()?))
     }
 
+    pub fn count_before(&self, time_ms: i64) -> usize {
+        time_ms
+            .checked_sub(1)
+            .map_or(0, |time_ms| self.count_through(time_ms))
+    }
+
+    /// Counts the samples at or before a time. Searches outward from where evenly spaced samples
+    /// would put it, so regular recordings need a few probes and any other stays logarithmic.
+    pub fn count_through(&self, time_ms: i64) -> usize {
+        let times = self.times.as_slice();
+        let Some((first, last)) = self.bounds() else {
+            return 0;
+        };
+        if time_ms < first {
+            return 0;
+        }
+        if time_ms >= last {
+            return times.len();
+        }
+        let share = first.abs_diff(time_ms) as f64 / first.abs_diff(last) as f64;
+        let guess = (share * (times.len() - 1) as f64) as usize;
+        let (mut low, mut high) = (0, times.len() - 1);
+        let mut step = 1;
+        if times[guess] <= time_ms {
+            low = guess;
+            while low + step < high {
+                if times[low + step] > time_ms {
+                    high = low + step;
+                    break;
+                }
+                low += step;
+                step *= 2;
+            }
+        } else {
+            high = guess;
+            while low + step < high {
+                if times[high - step] <= time_ms {
+                    low = high - step;
+                    break;
+                }
+                high -= step;
+                step *= 2;
+            }
+        }
+        low + times[low..high].partition_point(|&time| time <= time_ms)
+    }
+
     pub fn sample(&self, index: usize) -> Sample {
         let [east, north, altitude, speed] = &self.channels;
         Sample {

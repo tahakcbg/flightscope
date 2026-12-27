@@ -241,3 +241,29 @@ fn one_row_is_observed_only_at_its_own_time() {
     assert_eq!(flight.locate(43), Reading::AfterEnd);
     assert_eq!(flight.gap_count(), 0);
 }
+proptest! {
+    #[test]
+    fn time_searches_match_a_count(
+        steps in prop::collection::vec(prop_oneof![1i64..5, 1i64..5000, Just(i64::MAX / 50)], 0..90),
+        first in prop_oneof![Just(i64::MIN), -1000i64..1000],
+        probes in prop::collection::vec(any::<prop::sample::Index>(), 12),
+    ) {
+        let mut time = first;
+        let mut csv = HEADER.to_owned();
+        for step in steps {
+            csv.push_str(&format!("{time},0,0,0,0\n"));
+            time = time.saturating_add(step);
+        }
+        let log = import(csv.as_bytes(), &JobControl::default()).unwrap();
+        let times = log.times();
+        let near = probes.iter().filter(|_| !times.is_empty()).flat_map(|probe| {
+            let time = times[probe.index(times.len())];
+            [time.saturating_sub(1), time, time.saturating_add(1)]
+        });
+        for probe in near.chain([i64::MIN, 0, i64::MAX]) {
+            prop_assert_eq!(log.count_through(probe), times.iter().filter(|&&t| t <= probe).count());
+            prop_assert_eq!(log.count_before(probe), times.iter().filter(|&&t| t < probe).count());
+        }
+    }
+
+}

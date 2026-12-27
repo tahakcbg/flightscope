@@ -141,7 +141,7 @@ impl Flight {
         if time_ms > last {
             return Reading::AfterEnd;
         }
-        let left = times.partition_point(|&t| t <= time_ms) - 1;
+        let left = self.log.count_through(time_ms) - 1;
         if times[left] == time_ms {
             Reading::Observed { index: left }
         } else if self.is_connected(left) {
@@ -166,22 +166,16 @@ impl Flight {
     }
 
     pub fn last_sample_at_or_before(&self, time_ms: i64) -> Option<usize> {
-        self.log
-            .times()
-            .partition_point(|&t| t <= time_ms)
-            .checked_sub(1)
+        self.log.count_through(time_ms).checked_sub(1)
     }
 
     pub fn first_sample_after(&self, time_ms: i64) -> Option<usize> {
-        let index = self.log.times().partition_point(|&t| t <= time_ms);
+        let index = self.log.count_through(time_ms);
         (index < self.log.len()).then_some(index)
     }
 
     pub fn last_sample_before(&self, time_ms: i64) -> Option<usize> {
-        self.log
-            .times()
-            .partition_point(|&t| t < time_ms)
-            .checked_sub(1)
+        self.log.count_before(time_ms).checked_sub(1)
     }
 
     pub fn next_gap(&self, time_ms: i64) -> Option<Gap> {
