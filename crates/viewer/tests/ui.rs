@@ -709,6 +709,60 @@ fn labels_stand_still_while_the_aircraft_passes() {
 }
 
 #[test]
+#[ignore = "needs a GPU"]
+fn the_aircraft_and_its_ground_mark_never_cover_a_label() {
+    for source in [Source::Sample, Source::Demo] {
+        for size in [vec2(960.0, 640.0), vec2(1440.0, 900.0)] {
+            let mut app = rendering_app();
+            app.set_size(size);
+            let ctx = app.ctx.clone();
+            app.state_mut().open(&ctx, source.clone());
+            settle(&mut app);
+            for preset in [Preset::Overview, Preset::TopDown] {
+                perform(&mut app, Action::Frame(preset));
+                let last = session(&app).last_ms;
+                for step in 0..60 {
+                    let time_ms = last * step / 59;
+                    perform(&mut app, Action::Seek(time_ms));
+                    let (labels, marks) = labels_and_marks(&app);
+                    for (text, label) in &labels {
+                        for mark in &marks {
+                            assert!(!label.intersects(*mark), "{text} at {time_ms}, {size}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The labels on the route, and the circles of the aircraft and its mark on the ground.
+fn labels_and_marks(app: &App) -> (Vec<(String, Rect)>, Vec<Rect>) {
+    let (mut labels, mut marks) = (Vec::new(), Vec::new());
+    let view = area(app, "3D trajectory");
+    for clipped in &app.output().shapes {
+        match &clipped.shape {
+            egui::Shape::Text(text) if view.contains(text.pos) => {
+                let name = text.galley.text();
+                if ["Start", "End", "Gap ", "Last valid ", "Recovered "]
+                    .iter()
+                    .any(|start| name.starts_with(start))
+                {
+                    labels.push((name.to_owned(), text.visual_bounding_rect()));
+                }
+            }
+            egui::Shape::Circle(circle)
+                if view.contains(circle.center) && [3.0, 8.0].contains(&circle.radius) =>
+            {
+                marks.push(clipped.shape.visual_bounding_rect());
+            }
+            _ => {}
+        }
+    }
+    (labels, marks)
+}
+
+#[test]
 fn every_wide_gap_is_hatched_however_many_there_are() {
     let folder = tempfile::tempdir().unwrap();
     let rows = (0..30).flat_map(|gap| (0..5).map(move |i| (gap * 30_000 + i * 100, 5.0)));

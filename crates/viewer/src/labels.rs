@@ -9,6 +9,7 @@ pub struct Labels {
     taken: Vec<Rect>,
     leaders: Vec<Segment>,
     route: Vec<Segment>,
+    shadow: Vec<Segment>,
 }
 
 pub type Segment = [Pos2; 2];
@@ -22,12 +23,14 @@ impl Labels {
             taken: Vec::new(),
             leaders: Vec::new(),
             route: Vec::new(),
+            shadow: Vec::new(),
         }
     }
 
-    /// Prefers places that hide little of this route.
-    pub fn spare(&mut self, route: Vec<Segment>) {
+    /// Prefers places beside this route and its shadow, where the aircraft does not pass.
+    pub fn spare(&mut self, route: Vec<Segment>, shadow: Vec<Segment>) {
         self.route = route;
+        self.shadow = shadow;
     }
 
     /// Keeps labels away from something that is drawn anyway.
@@ -70,20 +73,37 @@ impl Labels {
             })
         });
         let reach = Rect::from_center_size(point, (size + Vec2::splat(100.0)) * 2.0);
-        let route: Vec<Segment> = self
-            .route
-            .iter()
-            .copied()
-            .filter(|&[from, to]| Rect::from_two_pos(from, to).intersects(reach))
-            .collect();
+        let near = |lines: &[Segment]| -> Vec<Segment> {
+            let lines = lines.iter().copied();
+            lines
+                .filter(|&[from, to]| Rect::from_two_pos(from, to).intersects(reach))
+                .collect()
+        };
+        let (route, shadow) = (near(&self.route), near(&self.shadow));
         let (place, _) = places
             .enumerate()
             .filter(|&(_, place)| self.is_free(place))
-            .map(|(order, place)| (place, order as f32 + self.cost(place, point, &route)))
+            .map(|(order, place)| {
+                let cost = self.cost(place, point, &route, &shadow);
+                (place, order as f32 + cost)
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
         self.taken.push(place);
         self.leaders.extend(leader(place, point));
         Some(place)
+    }
+
+    /// Another place for a label that something is passing over, or the same if there is none.
+    pub fn aside(&self, place: Rect, point: Pos2, prefers_right: bool, passing: &[Rect]) -> Rect {
+        if !passing.iter().any(|mark| mark.intersects(place)) {
+            return place;
+        }
+        let mut others = self.clone();
+        others.taken.retain(|&taken| taken != place);
+        others.taken.extend(passing);
+        others
+            .beside(point, place.size(), prefers_right)
+            .unwrap_or(place)
     }
 
     /// The first of these places that is free and hides the least of the route, or else the first.
@@ -97,10 +117,17 @@ impl Labels {
             .unwrap_or(places[0])
     }
 
-    /// Points of route that would be hidden, and a price for lines through text.
-    fn cost(&self, place: Rect, point: Pos2, route: &[Segment]) -> f32 {
+    /// Points of route and shadow in the way, and a price for lines through text.
+    fn cost(&self, place: Rect, point: Pos2, route: &[Segment], shadow: &[Segment]) -> f32 {
         const CROSSING: f32 = 80.0;
-        let hidden: f32 = route.iter().map(|&line| length_inside(line, place)).sum();
+        const AIRCRAFT: f32 = 10.0;
+        const GROUND_MARK: f32 = 4.0;
+        let inside = |lines: &[Segment], rect: Rect| -> f32 {
+            lines.iter().map(|&line| length_inside(line, rect)).sum()
+        };
+        let hidden = inside(route, place)
+            + 0.5 * inside(route, place.expand(AIRCRAFT))
+            + 0.5 * inside(shadow, place.expand(GROUND_MARK));
         let is_crossed = |line: Segment, rect: Rect| length_inside(line, rect) > 0.0;
         let through_text = leader(place, point).map_or(0, |line| {
             let others = self.taken.iter().filter(|taken| !taken.contains(point));
@@ -195,9 +222,36 @@ mod tests {
         let point = pos2(200.0, 150.0);
         let mut labels = Labels::new(area);
         let route = [pos2(200.0, 142.0), pos2(400.0, 142.0)];
-        labels.spare(vec![route]);
+        labels.spare(vec![route], Vec::new());
         let label = labels.beside(point, vec2(60.0, 16.0), true).unwrap();
         assert_eq!(length_inside(route, label), 0.0);
+    }
+
+    #[test]
+    fn a_label_leaves_room_for_the_aircraft_on_the_route_and_its_shadow() {
+        let area = Rect::from_min_max(Pos2::ZERO, pos2(400.0, 300.0));
+        let point = pos2(200.0, 150.0);
+        let route = [pos2(200.0, 150.0), pos2(400.0, 150.0)];
+        let shadow = [pos2(0.0, 175.0), pos2(400.0, 175.0)];
+        let mut labels = Labels::new(area);
+        labels.spare(vec![route], vec![shadow]);
+        let label = labels.beside(point, vec2(60.0, 16.0), true).unwrap();
+        assert_eq!(length_inside(route, label.expand(8.0)), 0.0);
+        assert_eq!(length_inside(shadow, label.expand(4.0)), 0.0);
+    }
+
+    #[test]
+    fn only_a_label_in_the_way_steps_aside() {
+        let area = Rect::from_min_max(Pos2::ZERO, pos2(400.0, 300.0));
+        let point = pos2(200.0, 150.0);
+        let mut labels = Labels::new(area);
+        let label = labels.beside(point, vec2(60.0, 16.0), true).unwrap();
+        let far = Rect::from_center_size(pos2(50.0, 50.0), Vec2::splat(18.0));
+        assert_eq!(labels.aside(label, point, true, &[far]), label);
+        let aircraft = Rect::from_center_size(label.center(), Vec2::splat(18.0));
+        let aside = labels.aside(label, point, true, &[far, aircraft]);
+        assert!(!aside.intersects(aircraft) && area.contains_rect(aside));
+        assert_eq!(labels.aside(label, point, true, &[area]), label);
     }
 
     #[test]
@@ -207,7 +261,7 @@ mod tests {
         let mut labels = Labels::new(area);
         let above = Rect::from_center_size(pos2(200.0, 122.0), vec2(120.0, 10.0));
         labels.avoid(above);
-        labels.spare(vec![[pos2(0.0, 150.0), pos2(400.0, 150.0)]]);
+        labels.spare(vec![[pos2(0.0, 150.0), pos2(400.0, 150.0)]], Vec::new());
         let label = labels.beside(point, vec2(80.0, 16.0), true).unwrap();
         let line = leader(label, point);
         assert!(line.is_none_or(|line| length_inside(line, above) == 0.0));

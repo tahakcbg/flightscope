@@ -88,6 +88,14 @@ fn pick(rect: Rect, pointer: Pos2, session: &mut Session) -> Option<usize> {
 /// A place, what to write beside it, and whether that should go to its right.
 type Tag = (Pos2, String, Color32, bool);
 
+struct PlacedTag {
+    point: Pos2,
+    place: Rect,
+    galley: Arc<Galley>,
+    color: Color32,
+    prefers_right: bool,
+}
+
 pub struct Overlay<'a> {
     pub painter: Painter,
     pub rect: Rect,
@@ -359,18 +367,30 @@ impl Overlay<'_> {
     pub fn draw(mut self, picked: Option<usize>) {
         let caption = self.caption();
         self.scale_bar();
-        // Labels depend on the camera alone, so that they stand still while the aircraft and the
-        // pointer move past them.
-        self.labels.spare(self.route_lines());
+        // Labels depend on the camera alone, so that they stand still during playback. Only one that
+        // the aircraft reaches steps aside.
+        let level = self.session.recording.route.floor().level();
+        let ground = |index: usize| {
+            let sample = self.session.flight().log().sample(index);
+            self.at_world(DVec3::new(sample.east_m, sample.north_m, level))
+        };
+        let route = self.route_lines(|index| self.sample_position(index));
+        let shadow = self.route_lines(ground);
+        self.labels.spare(route, shadow);
         let ends = self.endpoints();
         let gaps = self.gap_marks();
         self.axes();
         let unknown = self.unknown_position(caption);
         self.labels.avoid(unknown.0);
         let without_tags = self.labels.clone();
-        self.height_line();
-        for (point, text, color, prefers_right) in gaps.into_iter().chain(ends) {
-            self.tag(point, &text, color, prefers_right);
+        let passing = self.height_line();
+        let tags: Vec<_> = gaps
+            .into_iter()
+            .chain(ends)
+            .filter_map(|tag| self.place(tag))
+            .collect();
+        for tag in tags {
+            self.write(tag, &passing);
         }
         self.labels = without_tags;
         self.cursor(unknown);
@@ -378,7 +398,7 @@ impl Overlay<'_> {
     }
 
     /// Enough of the route to tell where labels would hide it.
-    fn route_lines(&self) -> Vec<Segment> {
+    fn route_lines(&self, place: impl Fn(usize) -> Option<Pos2>) -> Vec<Segment> {
         const LINES: usize = 512;
         const LONGEST: f32 = 60.0;
         let session = self.session;
@@ -391,7 +411,7 @@ impl Overlay<'_> {
             if next >= route.len() || gaps.get(gap).is_some_and(|&left| (left as usize) < next) {
                 return None;
             }
-            let (from, to) = (self.sample_position(first)?, self.sample_position(next)?);
+            let (from, to) = (place(first)?, place(next)?);
             // Samples far apart may be laps apart, with no line straight from one to the other.
             let is_shortcut = stride > 1 && from.distance(to) > LONGEST;
             Some([
@@ -546,19 +566,30 @@ impl Overlay<'_> {
         self.at(self.session.recording.route.position(index))
     }
 
-    /// Writes beside a point unless something more important is there.
-    fn tag(&mut self, point: Pos2, text: &str, color: Color32, prefers_right: bool) {
-        let galley = self
-            .painter
-            .layout_no_wrap(text.to_owned(), theme::label(), color);
+    /// Finds a place beside a point unless something more important is there.
+    fn place(&mut self, (point, text, color, prefers_right): Tag) -> Option<PlacedTag> {
+        let galley = self.painter.layout_no_wrap(text, theme::label(), color);
         let size = galley.size() + vec2(10.0, 4.0);
-        if let Some(place) = self.labels.beside(point, size, prefers_right) {
-            if let Some(line) = leader(place, point) {
-                let stroke = Stroke::new(1.0, color.gamma_multiply(0.5));
-                self.painter.line_segment(line, stroke);
-            }
-            theme::outlined(&self.painter, place.min + vec2(5.0, 2.0), &galley, color);
+        let place = self.labels.beside(point, size, prefers_right)?;
+        Some(PlacedTag {
+            point,
+            place,
+            galley,
+            color,
+            prefers_right,
+        })
+    }
+
+    fn write(&self, tag: PlacedTag, passing: &[Rect]) {
+        let place = self
+            .labels
+            .aside(tag.place, tag.point, tag.prefers_right, passing);
+        if let Some(line) = leader(place, tag.point) {
+            let stroke = Stroke::new(1.0, tag.color.gamma_multiply(0.5));
+            self.painter.line_segment(line, stroke);
         }
+        let corner = place.min + vec2(5.0, 2.0);
+        theme::outlined(&self.painter, corner, &tag.galley, tag.color);
     }
 
     fn mark(&mut self, center: Pos2, radius: f32) {
@@ -672,26 +703,33 @@ impl Overlay<'_> {
         }
     }
 
-    /// Joins the aircraft to the ground below it. Labels go on top of this, but not of the aircraft.
-    fn height_line(&self) {
+    /// Joins the aircraft to the ground below it. Returns what the aircraft and its mark on the
+    /// ground cover.
+    fn height_line(&self) -> Vec<Rect> {
         let session = self.session;
         let (Estimate::Observed(sample) | Estimate::Interpolated(sample)) =
             session.flight().estimate(session.cursor_ms())
         else {
-            return;
+            return Vec::new();
         };
         let point = DVec3::new(sample.east_m, sample.north_m, sample.altitude_m);
-        let level = session.recording.route.floor().level();
-        let (Some(center), Some(ground)) =
-            (self.at_world(point), self.at_world(point.with_z(level)))
-        else {
-            return;
+        let Some(center) = self.at_world(point) else {
+            return Vec::new();
         };
-        if ground.distance(center) > 12.0 {
+        let mut covered = vec![Rect::from_center_size(center, EguiVec2::splat(18.0))];
+        if let Some(ahead) = self.direction(point, center) {
+            let arrow = Rect::from_two_pos(center + ahead * 10.0, center + ahead * 26.0);
+            covered.push(arrow.expand(4.0));
+        }
+        let level = session.recording.route.floor().level();
+        let ground = self.at_world(point.with_z(level));
+        if let Some(ground) = ground.filter(|ground| ground.distance(center) > 12.0) {
             let stroke = Stroke::new(1.0, theme::TEXT_SOFT);
             theme::dashed_line(&self.painter, center, ground, stroke);
             self.painter.circle(ground, 3.0, theme::CANVAS, stroke);
+            covered.push(Rect::from_center_size(ground, EguiVec2::splat(8.0)));
         }
+        covered
     }
 
     fn aircraft(&mut self, sample: &Sample, status: Status) {
