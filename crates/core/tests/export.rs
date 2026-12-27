@@ -75,6 +75,72 @@ fn an_unwritable_folder_is_reported() {
     assert!(error.to_string().starts_with("Cannot write"));
 }
 
+#[test]
+fn an_accepted_cancellation_and_a_finished_export_exclude_each_other() {
+    let control = JobControl::default();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("part.csv");
+    export_interval(&sample(), (0, 60_000), &path, &control).unwrap();
+    assert!(!control.cancel());
+    assert!(path.exists());
+}
+
+#[test]
+fn only_regular_files_are_replaced() {
+    let folder = tempfile::tempdir().unwrap();
+    let result = export_interval(&sample(), (0, 1000), folder.path(), &JobControl::default());
+    assert!(matches!(result, Err(ExportError::NotAFile { .. })));
+
+    let path = folder.path().join("protected.csv");
+    fs::write(&path, "previous").unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    let result = export_interval(&sample(), (0, 1000), &path, &JobControl::default());
+    assert!(matches!(result, Err(ExportError::ReadOnly { .. })));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+    assert_eq!(entries(folder.path()), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_lead_to_the_file_they_name() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("survey.csv");
+    fs::write(&source, SAMPLE_FLIGHT).unwrap();
+    let log = open(&source, &JobControl::default()).unwrap();
+    let links = [
+        folder.path().join("soft.csv"),
+        folder.path().join("hard.csv"),
+    ];
+    symlink("survey.csv", &links[0]).unwrap();
+    fs::hard_link(&source, &links[1]).unwrap();
+    for link in &links {
+        let result = export_interval(&log, (0, 1000), link, &JobControl::default());
+        assert!(matches!(result, Err(ExportError::OverwritesSource { .. })));
+    }
+    assert_eq!(fs::read(&source).unwrap(), SAMPLE_FLIGHT);
+
+    let real = folder.path().join("real.csv");
+    let link = folder.path().join("link.csv");
+    fs::write(&real, "previous").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("real.csv", &link).unwrap();
+    export_interval(&log, (0, 1000), &link, &JobControl::default()).unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(fs::read_to_string(&real).unwrap().starts_with("time_ms"));
+    assert_eq!(
+        fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let dangling = folder.path().join("dangling.csv");
+    symlink("nowhere.csv", &dangling).unwrap();
+    let result = export_interval(&log, (0, 1000), &dangling, &JobControl::default());
+    assert!(matches!(result, Err(ExportError::Write { .. })));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
