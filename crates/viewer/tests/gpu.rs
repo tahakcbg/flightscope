@@ -367,6 +367,12 @@ fn simplified_routes_look_like_the_full_ones() {
         view.camera.pan(centred, viewport());
         view.camera.zoom(3.0);
         check_simplified(&state, &scene, Layer::Line, &view, is_flown, is_data);
+        let half = SceneView {
+            played: 30_000,
+            playhead: scene.point(30_000),
+            ..view
+        };
+        check_simplified(&state, &scene, Layer::Line, &half, is_flown, is_flown);
     }
 }
 
