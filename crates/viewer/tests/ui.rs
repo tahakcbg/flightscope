@@ -850,3 +850,28 @@ fn hovering_the_route_shows_its_reading() {
     let after = count_in_view(&mut app, is_white);
     assert!(after > before + 60, "{before} then {after}");
 }
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gap_labels_keep_clear_of_the_grid_caption() {
+    let mut app = rendering_app();
+    app.set_size(vec2(960.0, 640.0));
+    app.run_steps(4);
+    let text_area = |start: &str| {
+        let mut shapes = app.output().shapes.iter();
+        let area = shapes.find_map(|clipped| {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                return None;
+            };
+            text.galley
+                .text()
+                .starts_with(start)
+                .then(|| text.visual_bounding_rect())
+        });
+        area.expect("the text is drawn")
+    };
+    let caption = text_area("Grid ");
+    for label in ["Recovered ", "Last valid "] {
+        assert!(!text_area(label).intersects(caption), "{label}");
+    }
+}

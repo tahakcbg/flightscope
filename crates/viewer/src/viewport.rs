@@ -2,7 +2,7 @@ use eframe::egui::{
     Align, Align2, Color32, CursorIcon, Layout, Painter, PointerButton, Pos2, Rect, Sense, Stroke,
     TextureId, Ui, UiBuilder, Vec2 as EguiVec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
-use flightscope_core::{Channel, Estimate, Reading, Sample};
+use flightscope_core::{Estimate, Reading, Sample};
 use glam::{DVec3, Vec2, Vec3};
 
 use crate::app::Action;
@@ -123,8 +123,9 @@ pub fn controls(ui: &mut Ui, rect: Rect, session: &Session, actions: &mut Vec<Ac
 impl Overlay<'_> {
     pub fn draw(&self, picked: Option<usize>) {
         self.axes();
+        let caption = self.caption();
         self.endpoints();
-        self.gaps();
+        self.gaps(caption);
         self.cursor();
         self.hovered(picked);
         self.scale_bar();
@@ -296,7 +297,7 @@ impl Overlay<'_> {
         }
     }
 
-    fn gaps(&self) {
+    fn gaps(&self, caption: Rect) {
         let session = self.session;
         let flight = session.flight();
         let current = match flight.locate(session.cursor_ms()) {
@@ -316,24 +317,20 @@ impl Overlay<'_> {
             else {
                 continue;
             };
-            let sides = [
-                (vec2(-12.0, -8.0), Align2::RIGHT_BOTTOM),
-                (vec2(12.0, -8.0), Align2::LEFT_BOTTOM),
-            ];
-            let last_is_right = usize::from(last.x > recovered.x);
-            for (anchor, side, text) in [
+            let last_is_right = last.x > recovered.x;
+            for (anchor, is_right, text) in [
                 (last, last_is_right, format!("Last valid {}", clock(left))),
                 (
                     recovered,
-                    1 - last_is_right,
+                    !last_is_right,
                     format!("Recovered {}", clock(left + 1)),
                 ),
             ] {
-                let (mut offset, mut align) = sides[side];
-                if anchor.y - self.rect.top() < 28.0 {
-                    offset.y = -offset.y;
-                    align.0[1] = Align::Min;
-                }
+                let galley =
+                    self.painter
+                        .layout_no_wrap(text.clone(), theme::small_number(), theme::GAP);
+                let (offset, align) =
+                    beside(anchor, is_right, galley.size(), self.rect.top(), caption);
                 self.tag(anchor, offset, align, &text, theme::GAP);
             }
         }
@@ -446,22 +443,75 @@ impl Overlay<'_> {
             theme::small_number(),
             theme::TEXT_SOFT,
         );
-        let floor = session.recording.route.floor();
+    }
+
+    fn caption(&self) -> Rect {
+        let floor = self.session.recording.route.floor();
         let datum = if floor.is_datum {
             "local datum".to_owned()
         } else {
             format!("{} m", format::signed(floor.level(), 0))
         };
+        let text = format!(
+            "Grid {} at {datum}, {} samples",
+            format::length(self.grid_step),
+            format::count(self.session.recording.log().len() as u64),
+        );
         self.painter.text(
             self.rect.left_top() + vec2(theme::SPACE_4, theme::SPACE_3),
             Align2::LEFT_TOP,
-            format!(
-                "Grid {} at {datum}, {} samples",
-                format::length(self.grid_step),
-                format::count(session.recording.log().channel(Channel::East).len() as u64),
-            ),
+            text,
             theme::small_number(),
             theme::TEXT_FAINT,
-        );
+        )
+    }
+}
+/// Where a label goes next to a point without leaving the view or covering the caption.
+fn beside(
+    anchor: Pos2,
+    is_right: bool,
+    size: EguiVec2,
+    top: f32,
+    caption: Rect,
+) -> (EguiVec2, Align2) {
+    let (side, x) = if is_right {
+        (Align::Min, 12.0)
+    } else {
+        (Align::Max, -12.0)
+    };
+    let covers = |offset: EguiVec2, align: Align2| {
+        let label = align.anchor_size(anchor + offset, size);
+        label.expand(6.0).intersects(caption)
+    };
+    let above = (vec2(x, -8.0), Align2([side, Align::Max]));
+    if anchor.y - top >= 28.0 && !covers(above.0, above.1) {
+        return above;
+    }
+    let mut below = (vec2(x, 8.0), Align2([side, Align::Min]));
+    if covers(below.0, below.1) {
+        below.0.y = caption.bottom() + 7.0 - anchor.y;
+    }
+    below
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_never_cover_the_caption() {
+        let caption = Rect::from_min_size(pos2(16.0, 52.0), vec2(210.0, 14.0));
+        let size = vec2(115.0, 14.0);
+        for x in 0..80 {
+            for y in 0..60 {
+                let anchor = pos2(x as f32 * 5.0, 40.0 + y as f32 * 2.0);
+                for is_right in [false, true] {
+                    let (offset, align) = beside(anchor, is_right, size, 40.0, caption);
+                    let label = align.anchor_size(anchor + offset, size);
+                    assert!(!label.expand(2.0).intersects(caption), "{anchor:?}");
+                    assert!(label.top() >= 40.0, "{anchor:?}");
+                }
+            }
+        }
     }
 }
