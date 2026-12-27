@@ -19,4 +19,9 @@ pub use log::{Channel, FlightLog, ImportReport, Sample, TimeAnomaly, TimeAnomaly
 pub use playback::{Playback, SPEEDS};
 pub use reduce::{GapBand, Pyramid, TimeWindow, Trace, visible_range};
 
+/// A short survey loop with one gap, one repeated row and one reversed pair.
 pub const SAMPLE_FLIGHT: &[u8] = include_bytes!("../../../fixtures/survey.csv");
+
+/// A synthetic five-minute survey flight from takeoff to landing, made by
+/// `fixtures/generate_demo.py`.
+pub const DEMO_FLIGHT: &[u8] = include_bytes!("../../../fixtures/demo.csv");
