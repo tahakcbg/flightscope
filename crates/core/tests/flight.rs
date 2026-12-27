@@ -75,6 +75,53 @@ fn a_thousand_seeded_queries_match_the_linear_reader() {
     }
 }
 
+#[test]
+fn travel_is_known_only_where_the_samples_agree_on_it() {
+    let track = |csv: &str, time_ms| {
+        flight(&format!("{HEADER}{csv}"), 500)
+            .travel(time_ms)
+            .map(|travel| (travel.track_deg() * 10.0).round() / 10.0)
+    };
+    let east_then_north = "0,0,0,5,1\n100,1,0,5,1\n200,2,0,5,1\n300,2,1,5,1\n";
+    for (time_ms, expected) in [(0, 90.0), (50, 90.0), (100, 90.0), (250, 0.0), (300, 0.0)] {
+        assert_eq!(track(east_then_north, time_ms), Some(expected), "{time_ms}");
+    }
+    assert_eq!(track(east_then_north, 200), None);
+    assert_eq!(track("0,0,0,5,1\n100,-1,-1,5,1\n", 50), Some(225.0));
+
+    let around_a_gap = "0,0,0,5,1\n100,1,0,5,1\n5000,0,0,5,1\n5100,0,1,5,1\n9000,0,9,5,1\n";
+    assert_eq!(track(around_a_gap, 100), Some(90.0));
+    assert_eq!(track(around_a_gap, 2_000), None);
+    assert_eq!(track(around_a_gap, 5_000), Some(0.0));
+    assert_eq!(track(around_a_gap, 9_000), None);
+
+    let hovering = "0,0,0,5,0\n100,0.02,0,6,0\n200,0.01,0,7,0\n";
+    assert_eq!(track(hovering, 50), None);
+    assert_eq!(track(hovering, 100), None);
+    for time_ms in [-1, 0, 7] {
+        assert_eq!(track("0,1,1,1,0\n", time_ms), None);
+        assert_eq!(track("", time_ms), None);
+    }
+}
+
+#[test]
+fn a_wider_threshold_is_suggested_only_when_most_intervals_are_gaps() {
+    let suggested = |interval: i64, threshold| {
+        let rows: String = (0..20)
+            .map(|index| format!("{},0,0,0,0\n", index * interval))
+            .collect();
+        flight(&format!("{HEADER}{rows}"), threshold).suggested_threshold()
+    };
+    assert_eq!(suggested(100, 500), None);
+    assert_eq!(suggested(500, 500), None);
+    assert_eq!(suggested(1_000, 500), GapThreshold::from_millis(2_500));
+    assert_eq!(suggested(1_234, 500), GapThreshold::from_millis(3_100));
+    assert_eq!(suggested(2, 1), GapThreshold::from_millis(5));
+    assert_eq!(flight(HEADER, 500).suggested_threshold(), None);
+    let extreme = format!("{HEADER}{},0,0,0,0\n{},0,0,0,0\n", i64::MIN, i64::MAX);
+    assert!(flight(&extreme, 500).suggested_threshold().is_some());
+}
+
 fn arbitrary_csv() -> impl Strategy<Value = String> {
     let time = prop_oneof![
         8 => -40i64..40,

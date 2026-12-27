@@ -66,6 +66,43 @@ pub enum Estimate {
     Unknown,
 }
 
+/// Mean velocity between recorded positions. It says where the aircraft went, not where it faced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Travel {
+    pub east_mps: f64,
+    pub north_mps: f64,
+    pub up_mps: f64,
+}
+
+impl Travel {
+    const SLOWEST_MPS: f64 = 0.3;
+
+    /// Degrees clockwise from north.
+    pub fn track_deg(&self) -> f64 {
+        self.east_mps
+            .atan2(self.north_mps)
+            .to_degrees()
+            .rem_euclid(360.0)
+    }
+
+    fn between(from: &Sample, to: &Sample) -> Self {
+        let seconds = from.time_ms.abs_diff(to.time_ms) as f64 / 1000.0;
+        Self {
+            east_mps: (to.east_m - from.east_m) / seconds,
+            north_mps: (to.north_m - from.north_m) / seconds,
+            up_mps: (to.altitude_m - from.altitude_m) / seconds,
+        }
+    }
+
+    fn is_certain(&self) -> bool {
+        self.east_mps.hypot(self.north_mps) >= Self::SLOWEST_MPS
+    }
+
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.east_mps * other.east_mps + self.north_mps * other.north_mps > 0.0
+    }
+}
+
 #[derive(Debug)]
 pub struct Flight {
     log: Arc<FlightLog>,
@@ -104,6 +141,20 @@ impl Flight {
     /// The median connected interval, if the middle three quarters lie within 25% of it.
     pub fn regular_interval_ms(&self) -> Option<u64> {
         self.regular_interval_ms
+    }
+
+    /// Two and a half typical intervals, if the threshold is so short that it turns at least half
+    /// of all intervals into gaps.
+    pub fn suggested_threshold(&self) -> Option<GapThreshold> {
+        let typical = self.median_interval_ms?;
+        if typical <= self.threshold.as_millis() {
+            return None;
+        }
+        let wanted = typical
+            .saturating_mul(2)
+            .saturating_add(typical.div_ceil(2));
+        let rounding = 10_u64.pow(wanted.ilog10().saturating_sub(1));
+        GapThreshold::from_millis(wanted.div_ceil(rounding).saturating_mul(rounding))
     }
 
     pub fn gap_count(&self) -> usize {
@@ -170,6 +221,36 @@ impl Flight {
                 Estimate::Unknown
             }
         }
+    }
+
+    /// The direction of travel at a time, unless the aircraft hardly moves over the ground, turns
+    /// back at that very sample, or has no connected neighbour to compare with.
+    pub fn travel(&self, time_ms: i64) -> Option<Travel> {
+        let sample = |index| self.log.sample(index);
+        let travel = match self.locate(time_ms) {
+            Reading::Between { left } => Travel::between(&sample(left), &sample(left + 1)),
+            Reading::Observed { index } => {
+                let before = index.checked_sub(1).filter(|&left| self.is_connected(left));
+                let after = self.is_connected(index).then_some(index + 1);
+                if let (Some(before), Some(after)) = (before, after) {
+                    let [from, at, to] = [before, index, after].map(sample);
+                    if !Travel::between(&from, &at).agrees_with(&Travel::between(&at, &to)) {
+                        return None;
+                    }
+                }
+                if before.is_none() && after.is_none() {
+                    return None;
+                }
+                Travel::between(
+                    &sample(before.unwrap_or(index)),
+                    &sample(after.unwrap_or(index)),
+                )
+            }
+            Reading::Empty | Reading::BeforeStart | Reading::AfterEnd | Reading::Gap { .. } => {
+                return None;
+            }
+        };
+        travel.is_certain().then_some(travel)
     }
 
     /// The interpolated value of one column strictly between two connected samples.
