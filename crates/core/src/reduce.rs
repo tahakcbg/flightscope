@@ -1,39 +1,31 @@
 use std::ops::Range;
 
 use crate::flight::Flight;
+use crate::parallel;
 
 const BASE_BLOCK: usize = 64;
 const FANOUT: usize = 8;
+const LANES: usize = 4;
+const TASK_ROWS: usize = BASE_BLOCK * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Extrema {
     pub min: u32,
     pub max: u32,
+    pub low: f64,
+    pub high: f64,
 }
 
 impl Extrema {
-    fn single(index: usize) -> Self {
-        let index = index as u32;
-        Self {
-            min: index,
-            max: index,
+    fn merge(self, later: Self) -> Self {
+        let mut merged = self;
+        if later.low < self.low {
+            (merged.min, merged.low) = (later.min, later.low);
         }
-    }
-
-    fn merge(self, later: Self, values: &[f64]) -> Self {
-        let value = |index: u32| values[index as usize];
-        Self {
-            min: if value(later.min) < value(self.min) {
-                later.min
-            } else {
-                self.min
-            },
-            max: if value(later.max) > value(self.max) {
-                later.max
-            } else {
-                self.max
-            },
+        if later.high > self.high {
+            (merged.max, merged.high) = (later.max, later.high);
         }
+        merged
     }
 }
 
@@ -44,20 +36,24 @@ pub struct Pyramid {
 
 impl Pyramid {
     pub fn new(values: &[f64]) -> Self {
+        let starts = (0..values.len()).step_by(TASK_ROWS).collect();
+        let parts = parallel::map(
+            starts,
+            || (),
+            |(), start| {
+                let end = values.len().min(start + TASK_ROWS);
+                (start..end)
+                    .step_by(BASE_BLOCK)
+                    .filter_map(|start| scan(values, start..end.min(start + BASE_BLOCK)))
+                    .collect::<Vec<_>>()
+            },
+        );
         let mut levels = Vec::new();
-        let mut current: Vec<Extrema> = (0..values.len())
-            .step_by(BASE_BLOCK)
-            .filter_map(|start| scan(values, start..(start + BASE_BLOCK).min(values.len())))
-            .collect();
+        let mut current = parts.concat();
         while current.len() > 1 {
             let next = current
                 .chunks(FANOUT)
-                .filter_map(|blocks| {
-                    blocks
-                        .iter()
-                        .copied()
-                        .reduce(|left, right| left.merge(right, values))
-                })
+                .filter_map(|nodes| nodes.iter().copied().reduce(Extrema::merge))
                 .collect();
             levels.push(std::mem::replace(&mut current, next));
         }
@@ -71,43 +67,71 @@ impl Pyramid {
         if first_block >= last_block {
             return scan(values, range);
         }
-        let head = scan(values, range.start..first_block * BASE_BLOCK);
-        let body = self.block_extrema(values, 0, first_block..last_block);
-        let tail = scan(values, last_block * BASE_BLOCK..range.end);
-        join([head, body, tail], values)
+        join([
+            scan(values, range.start..first_block * BASE_BLOCK),
+            self.block_extrema(0, first_block..last_block),
+            scan(values, last_block * BASE_BLOCK..range.end),
+        ])
     }
 
-    fn block_extrema(&self, values: &[f64], level: usize, blocks: Range<usize>) -> Option<Extrema> {
+    fn block_extrema(&self, level: usize, blocks: Range<usize>) -> Option<Extrema> {
         let nodes = &self.levels[level];
         let first_parent = blocks.start.div_ceil(FANOUT);
         let last_parent = blocks.end / FANOUT;
-        let fold = |range: Range<usize>| {
-            nodes[range]
-                .iter()
-                .copied()
-                .reduce(|left, right| left.merge(right, values))
-        };
+        let fold = |range: Range<usize>| nodes[range].iter().copied().reduce(Extrema::merge);
         if first_parent >= last_parent || level + 1 == self.levels.len() {
             return fold(blocks);
         }
-        let head = fold(blocks.start..first_parent * FANOUT);
-        let body = self.block_extrema(values, level + 1, first_parent..last_parent);
-        let tail = fold(last_parent * FANOUT..blocks.end);
-        join([head, body, tail], values)
+        join([
+            fold(blocks.start..first_parent * FANOUT),
+            self.block_extrema(level + 1, first_parent..last_parent),
+            fold(last_parent * FANOUT..blocks.end),
+        ])
     }
 }
 
 fn scan(values: &[f64], range: Range<usize>) -> Option<Extrema> {
-    range
-        .map(Extrema::single)
-        .reduce(|left, right| left.merge(right, values))
+    let start = range.start as u32;
+    let block = &values[range];
+    let (lanes, rest) = block.as_chunks::<LANES>();
+    let mut lows = [f64::INFINITY; LANES];
+    let mut highs = [f64::NEG_INFINITY; LANES];
+    for lane in lanes {
+        for slot in 0..LANES {
+            let value = lane[slot];
+            lows[slot] = if value < lows[slot] {
+                value
+            } else {
+                lows[slot]
+            };
+            highs[slot] = if value > highs[slot] {
+                value
+            } else {
+                highs[slot]
+            };
+        }
+    }
+    let low = lows
+        .iter()
+        .chain(rest)
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let high = highs
+        .iter()
+        .chain(rest)
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let first = |wanted: f64| block.iter().position(|&value| value == wanted);
+    Some(Extrema {
+        min: start + first(low)? as u32,
+        max: start + first(high)? as u32,
+        low,
+        high,
+    })
 }
 
-fn join(parts: [Option<Extrema>; 3], values: &[f64]) -> Option<Extrema> {
-    parts
-        .into_iter()
-        .flatten()
-        .reduce(|left, right| left.merge(right, values))
+fn join(parts: [Option<Extrema>; 3]) -> Option<Extrema> {
+    parts.into_iter().flatten().reduce(Extrema::merge)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +143,11 @@ pub struct TimeWindow {
 impl TimeWindow {
     pub fn span_ms(&self) -> u64 {
         self.start_ms.abs_diff(self.end_ms)
+    }
+
+    pub fn samples(&self, flight: &Flight) -> Range<usize> {
+        let start = flight.log().count_before(self.start_ms);
+        start..flight.log().count_through(self.end_ms).max(start)
     }
 
     fn column_end(&self, column: usize, columns: usize) -> i64 {
@@ -159,8 +188,7 @@ impl Trace {
         self.points.clear();
         self.run_ends.clear();
         let times = flight.log().times();
-        let first = times.partition_point(|&t| t < window.start_ms);
-        let end = times.partition_point(|&t| t <= window.end_ms);
+        let Range { start: first, end } = window.samples(flight);
 
         if first > 0 && flight.is_connected(first - 1) {
             self.points.push(first as u32 - 1);
@@ -185,7 +213,7 @@ impl Trace {
                 let stop = if column + 1 == columns {
                     end
                 } else {
-                    start + times[start..end].partition_point(|&t| t < limit)
+                    flight.log().count_before(limit).clamp(start, end)
                 };
                 if start < stop {
                     reducer.push_column(start..stop);
