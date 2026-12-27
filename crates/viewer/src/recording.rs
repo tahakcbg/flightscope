@@ -271,3 +271,33 @@ impl Session {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_aircraft_moves_between_samples_but_waits_at_a_gap() {
+        let (threshold, control) = (GapThreshold::default(), JobControl::default());
+        let sample_flight = Recording::load(None, threshold, None, &control).unwrap();
+        let mut session = Session::new(sample_flight, 1);
+        let gap = session.flight().gap(0).unwrap();
+        let times = session.recording.log().times()[..2].to_vec();
+        let recorded = Arc::clone(&session.recording);
+        let [start, end] = [0, 1].map(|sample| recorded.route.position(sample));
+
+        session
+            .playback
+            .seek(times[0] + times[0].abs_diff(times[1]) as i64 / 4);
+        let (sample, position) = session.playhead();
+        assert_eq!(sample, 0);
+        assert!(position.distance(start.lerp(end, 0.25)) < 1e-4 * start.distance(end));
+        assert!(start.distance(end) > 0.0);
+
+        session.playback.seek(gap.left_ms + 1);
+        assert_eq!(
+            session.playhead(),
+            (gap.left as u32, recorded.route.position(gap.left))
+        );
+    }
+}
