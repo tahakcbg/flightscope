@@ -357,37 +357,53 @@ fn show_compass(ui: &Ui, rect: Rect, session: &Session, actions: &mut Vec<Action
 
 impl Overlay<'_> {
     pub fn draw(mut self, picked: Option<usize>) {
-        let below_caption = self.caption().left_bottom() + vec2(0.0, theme::SPACE_2);
+        let caption = self.caption();
         self.scale_bar();
         // Labels depend on the camera alone, so that they stand still while the aircraft and the
         // pointer move past them.
-        let (unknown, unknown_text) = self.unknown_position(below_caption);
-        self.labels.avoid(unknown);
         self.labels.spare(self.route_lines());
         let ends = self.endpoints();
         let gaps = self.gap_marks();
         self.axes();
+        let unknown = self.unknown_position(caption);
+        self.labels.avoid(unknown.0);
         let without_tags = self.labels.clone();
+        self.height_line();
         for (point, text, color, prefers_right) in gaps.into_iter().chain(ends) {
             self.tag(point, &text, color, prefers_right);
         }
         self.labels = without_tags;
-        self.cursor(unknown, unknown_text);
+        self.cursor(unknown);
         self.hovered(picked);
     }
 
     /// Enough of the route to tell where labels would hide it.
     fn route_lines(&self) -> Vec<Segment> {
         const LINES: usize = 512;
-        let route = &self.session.recording.route;
-        let points: Vec<Option<Pos2>> = (0..route.len())
-            .step_by(route.len().div_ceil(LINES).max(1))
-            .map(|sample| self.sample_position(sample))
-            .collect();
-        points
-            .windows(2)
-            .filter_map(|pair| Some([pair[0]?, pair[1]?]))
-            .collect()
+        const LONGEST: f32 = 60.0;
+        let session = self.session;
+        let route = &session.recording.route;
+        let gaps = session.flight().gap_lefts();
+        let stride = route.len().div_ceil(LINES).max(1);
+        let line = |first: usize| {
+            let next = first + stride;
+            let gap = gaps.partition_point(|&left| (left as usize) < first);
+            if next >= route.len() || gaps.get(gap).is_some_and(|&left| (left as usize) < next) {
+                return None;
+            }
+            let (from, to) = (self.sample_position(first)?, self.sample_position(next)?);
+            // Samples far apart may be laps apart, with no line straight from one to the other.
+            let is_shortcut = stride > 1 && from.distance(to) > LONGEST;
+            Some([
+                from,
+                if is_shortcut {
+                    from + vec2(4.0, 0.0)
+                } else {
+                    to
+                },
+            ])
+        };
+        (0..route.len()).step_by(stride).filter_map(line).collect()
     }
 
     fn at(&self, local: Vec3) -> Option<Pos2> {
@@ -624,52 +640,65 @@ impl Overlay<'_> {
         tags
     }
 
-    fn unknown_position(&self, corner: Pos2) -> (Rect, Arc<Galley>) {
+    /// The message for a gap and where it hides least. The place is kept free all the time, so that
+    /// labels do not move when a gap begins.
+    fn unknown_position(&self, caption: Rect) -> (Rect, Arc<Galley>) {
         let galley = self.painter.layout_no_wrap(
             "Position unknown at the cursor".to_owned(),
             theme::strong(),
             theme::GAP,
         );
-        (Rect::from_min_size(corner, galley.size()), galley)
+        let size = galley.size();
+        let below_caption = caption.left_bottom() + vec2(0.0, theme::SPACE_2);
+        let bottom = self.rect.center_bottom() - vec2(0.0, theme::SPACE_3);
+        let above_scale = self.rect.left_bottom() + vec2(theme::SPACE_4, -64.0);
+        let places = [
+            Rect::from_min_size(below_caption, size),
+            Align2::CENTER_BOTTOM.anchor_size(bottom, size),
+            Align2::LEFT_BOTTOM.anchor_size(above_scale, size),
+            Align2::CENTER_BOTTOM.anchor_size(bottom - vec2(0.0, 28.0), size),
+        ];
+        (self.labels.clearest(places), galley)
     }
 
-    fn cursor(&mut self, unknown: Rect, unknown_text: Arc<Galley>) {
+    fn cursor(&mut self, (unknown, unknown_text): (Rect, Arc<Galley>)) {
         let session = self.session;
-        let cursor = session.cursor_ms();
-        match session.flight().estimate(cursor) {
+        match session.flight().estimate(session.cursor_ms()) {
             Estimate::Observed(sample) => self.aircraft(&sample, Status::Observed),
             Estimate::Interpolated(sample) => self.aircraft(&sample, Status::Estimated),
             Estimate::Unknown => {
-                let fill = theme::CANVAS.gamma_multiply(0.75);
-                self.painter
-                    .rect_filled(unknown.expand2(vec2(8.0, 4.0)), theme::RADIUS, fill);
-                self.painter.galley(unknown.min, unknown_text, theme::GAP);
+                theme::outlined(&self.painter, unknown.min, &unknown_text, theme::GAP);
             }
+        }
+    }
+
+    /// Joins the aircraft to the ground below it. Labels go on top of this, but not of the aircraft.
+    fn height_line(&self) {
+        let session = self.session;
+        let (Estimate::Observed(sample) | Estimate::Interpolated(sample)) =
+            session.flight().estimate(session.cursor_ms())
+        else {
+            return;
+        };
+        let point = DVec3::new(sample.east_m, sample.north_m, sample.altitude_m);
+        let level = session.recording.route.floor().level();
+        let (Some(center), Some(ground)) =
+            (self.at_world(point), self.at_world(point.with_z(level)))
+        else {
+            return;
+        };
+        if ground.distance(center) > 12.0 {
+            let stroke = Stroke::new(1.0, theme::TEXT_SOFT);
+            theme::dashed_line(&self.painter, center, ground, stroke);
+            self.painter.circle(ground, 3.0, theme::CANVAS, stroke);
         }
     }
 
     fn aircraft(&mut self, sample: &Sample, status: Status) {
         let point = DVec3::new(sample.east_m, sample.north_m, sample.altitude_m);
-        let level = self.session.recording.route.floor().level();
         let Some(center) = self.at_world(point) else {
             return;
         };
-        if let Some(ground) = self.at_world(point.with_z(level))
-            && ground.distance(center) > 12.0
-        {
-            theme::dashed_line(
-                &self.painter,
-                center,
-                ground,
-                Stroke::new(1.0, theme::TEXT_SOFT),
-            );
-            self.painter.circle(
-                ground,
-                3.0,
-                theme::CANVAS,
-                Stroke::new(1.0, theme::TEXT_SOFT),
-            );
-        }
         if let Some(ahead) = self.direction(point, center) {
             let arrow = |tip: f32, base: f32, half_width: f32| {
                 let across = ahead.rot90() * half_width;

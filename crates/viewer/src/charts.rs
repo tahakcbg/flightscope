@@ -38,6 +38,7 @@ struct CachedTrace {
     drawn_in: Option<Rect>,
     shapes: Vec<Shape>,
     detail: Detail,
+    has_bars: bool,
 }
 
 /// How the samples in view are drawn.
@@ -136,6 +137,7 @@ impl CachedTrace {
         let lone_runs = || self.trace.runs().filter(|run| run.len() == 1);
         let few_alone = lone_runs().nth(CROWDED).is_none();
         let has_bars = matches!(self.detail, Detail::Range(_)) && !few_alone;
+        self.has_bars = has_bars;
         if has_bars {
             let mut alone = lone_runs().map(|run| run[0]);
             push_bars(&mut self.shapes, &columns_of(&mut alone), area.left());
@@ -470,7 +472,7 @@ pub fn draw_gap_bands(painter: &Painter, axis: &TimeAxis, area: Rect, bands: &[G
         let right = axis.x_of(band.right_ms).min(area.right());
         let rect = Rect::from_x_y_ranges(left..=right.max(left + 1.5), area.y_range());
         painter.rect_filled(rect, 0, theme::GAP.gamma_multiply(0.07));
-        if rect.width() > 4.0 && band.gaps == 1 && bands.len() <= CROWDED {
+        if rect.width() > 4.0 && band.gaps == 1 {
             theme::hatch(painter, rect, theme::GAP.gamma_multiply(0.32));
         }
         for x in [rect.left(), rect.right()] {
@@ -545,6 +547,9 @@ impl PlotFrame<'_> {
                 "Lowest to highest of {} unconnected samples per bar",
                 format::count(cached.samples_per_bar(area) as u64)
             ),
+            Detail::Range(_) if cached.has_bars => {
+                "Lowest to highest per pixel, or per bar where not connected".to_owned()
+            }
             Detail::Range(samples) => format!(
                 "Lowest to highest of {} samples per pixel",
                 format::count(samples as u64)

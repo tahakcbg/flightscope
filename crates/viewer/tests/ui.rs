@@ -695,6 +695,29 @@ fn labels_stand_still_while_the_aircraft_passes() {
 }
 
 #[test]
+fn every_wide_gap_is_hatched_however_many_there_are() {
+    let folder = tempfile::tempdir().unwrap();
+    let rows = (0..30).flat_map(|gap| (0..5).map(move |i| (gap * 30_000 + i * 100, 5.0)));
+    let path = write_log(folder.path(), "gaps.csv", rows);
+    let mut app = empty_app();
+    open_file(&mut app, &path);
+    let plot = area(&app, "Altitude plot");
+    let shapes = app.output().shapes.iter();
+    let hatched = shapes.filter_map(|clipped| match &clipped.shape {
+        egui::Shape::LineSegment {
+            points: [from, to], ..
+        } => {
+            let is_slanted = from.x != to.x && from.y != to.y;
+            (is_slanted && plot.contains_rect(clipped.clip_rect)).then_some(clipped.clip_rect)
+        }
+        _ => None,
+    });
+    let mut bands: Vec<i32> = hatched.map(|rect| rect.left().round() as i32).collect();
+    bands.dedup();
+    assert_eq!(bands.len(), 29);
+}
+
+#[test]
 fn estimated_numbers_say_so_and_derived_ones_say_where_they_come_from() {
     let mut app = sample_app();
     let times = session(&app).recording.log().times();

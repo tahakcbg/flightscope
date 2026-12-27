@@ -86,6 +86,17 @@ impl Labels {
         Some(place)
     }
 
+    /// The first of these places that is free and hides the least of the route, or else the first.
+    pub fn clearest(&self, places: [Rect; 4]) -> Rect {
+        let hidden = |place: &Rect| -> f32 {
+            let lines = self.route.iter();
+            lines.map(|&line| length_inside(line, *place)).sum()
+        };
+        let free = places.into_iter().filter(|&place| self.is_free(place));
+        free.min_by(|a, b| hidden(a).total_cmp(&hidden(b)))
+            .unwrap_or(places[0])
+    }
+
     /// Points of route that would be hidden, and a price for lines through text.
     fn cost(&self, place: Rect, point: Pos2, route: &[Segment]) -> f32 {
         const CROSSING: f32 = 80.0;
