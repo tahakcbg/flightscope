@@ -12,8 +12,8 @@ const MIN_VERTICES: usize = 4_096;
 const LEVELS: usize = 9;
 const COARSEST: f32 = 1.0 / 512.0;
 
-/// Pieces behind others are left out from this level on. Finer levels are only used close up,
-/// where few pieces are on screen.
+/// Repeated parts of the line are left out from this level on. Finer levels are only used close
+/// up, where few pieces are on screen.
 const FIRST_COVERED: usize = 4;
 const FIRST_THINNED: usize = 3;
 
@@ -76,9 +76,13 @@ impl Part {
         self.ends.push(self.vertices.len() as u32);
     }
 
-    fn piece(&self, index: usize) -> &[Vertex] {
+    fn range(&self, index: usize) -> Range<usize> {
         let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.vertices[start as usize..self.ends[index] as usize]
+        start as usize..self.ends[index] as usize
+    }
+
+    fn piece(&self, index: usize) -> &[Vertex] {
+        &self.vertices[self.range(index)]
     }
 }
 
@@ -207,8 +211,9 @@ impl<P: Fn(usize) -> Vec3 + Sync> Pieces<'_, P> {
         }
     }
 
-    /// Removes every piece that stays within the error of earlier ones that remain. The first
-    /// of several laps is kept, so that a place looks flown from its first visit on.
+    /// Removes every stretch between two corners that stays within `COVER` times the error of
+    /// earlier ones that remain. The first of several laps is kept, so that a place looks flown
+    /// from its first visit on.
     fn hide_covered(
         &self,
         slots: Range<usize>,
@@ -218,21 +223,9 @@ impl<P: Fn(usize) -> Vec3 + Sync> Pieces<'_, P> {
     ) {
         let mut by_time: Vec<usize> = (0..slots.len()).collect();
         by_time.sort_unstable_by_key(|&index| self.order[slots.start + index]);
-        let mut is_hidden = vec![true; slots.len()];
         for (part, &tolerance) in parts.iter_mut().zip(tolerances).skip(FIRST_COVERED) {
-            if let Some(kept) = uncovered(part, &by_time, Grid::new(tolerance * COVER), cells) {
-                by_time = kept;
-            }
-            is_hidden.fill(true);
-            by_time.iter().for_each(|&index| is_hidden[index] = false);
-            let mut remaining = Part::default();
-            for (index, &is_hidden) in is_hidden.iter().enumerate() {
-                if !is_hidden {
-                    remaining.vertices.extend_from_slice(part.piece(index));
-                }
-                remaining.end_piece();
-            }
-            *part = remaining;
+            hide_repeats(part, &by_time, Grid::new(tolerance * COVER), cells);
+            by_time.retain(|&index| !part.piece(index).is_empty());
         }
     }
 
@@ -290,29 +283,46 @@ impl<P: Fn(usize) -> Vec3 + Sync> Pieces<'_, P> {
     }
 }
 
-/// The pieces that reach a cell no earlier one does, unless that is true of most of them.
-fn uncovered(
-    part: &Part,
-    by_time: &[usize],
-    grid: Grid,
-    cells: &mut CellSet,
-) -> Option<Vec<usize>> {
-    let enough = (by_time.len() / 4).max(256);
+/// Keeps the stretches that reach a cell no earlier one does, unless that is true of most of
+/// them. Pieces that are not listed are emptied.
+fn hide_repeats(part: &mut Part, by_time: &[usize], grid: Grid, cells: &mut CellSet) {
     cells.clear();
-    let mut kept = Vec::with_capacity(by_time.len());
+    let enough = (by_time.len() / 4).max(256);
+    let mut is_new = vec![false; part.vertices.len()];
+    let (mut kept, mut seen) = (0, 0);
     for (tried, &index) in by_time.iter().enumerate() {
-        if tried >= enough && kept.len() * 4 > tried * 3 {
-            return None;
+        if tried >= enough && kept * 4 > seen * 3 {
+            is_new.fill(true);
+            break;
         }
-        let mut is_new = false;
-        for cell in grid.along(part.piece(index)) {
-            is_new |= cells.insert(cell);
-        }
-        if is_new {
-            kept.push(index);
+        let range = part.range(index);
+        let stretches = part.vertices[range.clone()].windows(2);
+        for (is_new, pair) in is_new[range].iter_mut().zip(stretches) {
+            for cell in grid.along(pair) {
+                *is_new |= cells.insert(cell);
+            }
+            kept += usize::from(*is_new);
+            seen += (pair[0][3] & 1) as usize;
         }
     }
-    Some(kept)
+    let mut is_listed = vec![false; part.ends.len()];
+    by_time.iter().for_each(|&index| is_listed[index] = true);
+    let mut remaining = Part::default();
+    for (index, is_listed) in is_listed.into_iter().enumerate() {
+        let mut follows = false;
+        for at in part.range(index).filter(|_| is_listed) {
+            let [x, y, z, tag] = part.vertices[at];
+            let leads = is_new[at] && tag & 1 == 1;
+            if leads || follows {
+                remaining
+                    .vertices
+                    .push([x, y, z, tag & !1 | u32::from(leads)]);
+            }
+            follows = leads;
+        }
+        remaining.end_piece();
+    }
+    *part = remaining;
 }
 
 fn thinned(finer: &Part, grid: Grid, cells: &mut CellSet) -> Part {
@@ -584,7 +594,7 @@ mod tests {
         let path = circling(100_000, 0.02);
         path.check_lines();
         let levels = path.lines();
-        assert!(levels.last().unwrap().vertices.len() < 100_000 / 4);
+        assert!(levels.last().unwrap().vertices.len() < 100_000 / 25);
         assert!(!piece(levels.last().unwrap(), path.order.len() - 1).is_empty());
     }
 
