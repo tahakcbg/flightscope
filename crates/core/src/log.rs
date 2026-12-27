@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::{mem, thread};
 
 pub const HEADER: [&str; 5] = ["time_ms", "east_m", "north_m", "altitude_m", "speed_mps"];
 
@@ -131,31 +132,79 @@ impl FlightLog {
         self.lines.push(line);
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.times.truncate(len);
-        for column in &mut self.channels {
-            column.truncate(len);
+    pub(crate) fn zeroed(rows: usize) -> Self {
+        Self {
+            times: vec![0; rows],
+            channels: std::array::from_fn(|_| vec![0.0; rows]),
+            lines: vec![0; rows],
+            ..Self::default()
         }
-        self.lines.truncate(len);
+    }
+
+    pub(crate) fn rows_mut(&mut self) -> RowsMut<'_> {
+        RowsMut {
+            times: &mut self.times,
+            channels: self.channels.each_mut().map(Vec::as_mut_slice),
+            lines: &mut self.lines,
+        }
+    }
+
+    pub(crate) fn each_column(
+        &mut self,
+        times: impl FnOnce(&mut Vec<i64>) + Send,
+        channel: impl Fn(&mut Vec<f64>) + Sync,
+        lines: impl FnOnce(&mut Vec<u32>),
+    ) {
+        thread::scope(|scope| {
+            scope.spawn(|| times(&mut self.times));
+            for column in &mut self.channels {
+                scope.spawn(|| channel(column));
+            }
+            lines(&mut self.lines);
+        });
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
-        self.times.shrink_to_fit();
-        for column in &mut self.channels {
-            column.shrink_to_fit();
+        if self.times.capacity() - self.len() > self.len() / 8 {
+            self.each_column(Vec::shrink_to_fit, Vec::shrink_to_fit, Vec::shrink_to_fit);
         }
-        self.lines.shrink_to_fit();
-    }
-
-    pub(crate) fn copy_row(&mut self, from: usize, to: usize) {
-        self.times[to] = self.times[from];
-        for column in &mut self.channels {
-            column[to] = column[from];
-        }
-        self.lines[to] = self.lines[from];
     }
 
     pub(crate) fn same_values(&self, a: usize, b: usize) -> bool {
         self.channels.iter().all(|column| column[a] == column[b])
     }
+}
+
+pub(crate) struct RowsMut<'a> {
+    times: &'a mut [i64],
+    channels: [&'a mut [f64]; 4],
+    lines: &'a mut [u32],
+}
+
+impl<'a> RowsMut<'a> {
+    pub(crate) fn take(&mut self, rows: usize) -> Self {
+        RowsMut {
+            times: split_front(&mut self.times, rows),
+            channels: self
+                .channels
+                .each_mut()
+                .map(|column| split_front(column, rows)),
+            lines: split_front(&mut self.lines, rows),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&mut self, row: usize, time_ms: i64, values: [f64; 4], line: u32) {
+        self.times[row] = time_ms;
+        for (column, value) in self.channels.iter_mut().zip(values) {
+            column[row] = value;
+        }
+        self.lines[row] = line;
+    }
+}
+
+fn split_front<'a, T>(column: &mut &'a mut [T], rows: usize) -> &'a mut [T] {
+    let (front, rest) = mem::take(column).split_at_mut(rows);
+    *column = rest;
+    front
 }

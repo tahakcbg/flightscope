@@ -1,8 +1,9 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use flightscope_core::{
     Channel, FlightLog, ImportError, ImportReport, JobControl, TimeAnomalyKind, import, open,
 };
+use proptest::prelude::*;
 
 const HEADER: &str = "time_ms,east_m,north_m,altitude_m,speed_mps\n";
 
@@ -266,4 +267,207 @@ fn progress_counts_every_byte() {
     let text = format!("{HEADER}0,1,2,3,4\n");
     import(text.as_bytes(), &control).unwrap();
     assert_eq!(control.bytes_processed(), text.len() as u64);
+}
+
+#[test]
+fn quotes_never_span_lines() {
+    let error = parse("0,1,2,3,4\n1,\"2,3,4,5\n2,1,2,3,4\n3,1\",2,3,4\n").unwrap_err();
+    assert!(
+        matches!(error, ImportError::UnclosedQuote { line: 3 }),
+        "{error}"
+    );
+    assert_eq!(
+        parse("\"7\",\"1\",\"-2\",\"3\",\"4\"\n").unwrap().times(),
+        [7]
+    );
+    for (body, expected) in [
+        (
+            "0,\"1,5\",2,3,4\n",
+            "east_m \"1,5\", which is not a decimal",
+        ),
+        ("0,\"1\"5,2,3,4\n", "which is not a decimal"),
+        ("0,\"\",2,3,4\n", "no value for east_m"),
+        ("0,\"1\"\"\",2,3,4\n", "which is not a decimal"),
+    ] {
+        let message = parse(body).unwrap_err().to_string();
+        assert!(message.contains(expected), "{body:?} gave {message:?}");
+    }
+}
+
+#[test]
+fn an_endless_line_is_rejected_with_bounded_memory() {
+    struct Zeros(u64);
+    impl Read for Zeros {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0 += buffer.len() as u64;
+            assert!(self.0 < 1 << 20, "import kept buffering one line");
+            buffer.fill(b'0');
+            Ok(buffer.len())
+        }
+    }
+    let reader = HEADER.as_bytes().chain(Zeros(0));
+    let error = import(reader, &JobControl::default()).unwrap_err();
+    assert!(
+        matches!(error, ImportError::LineTooLong { line: 2 }),
+        "{error}"
+    );
+}
+
+/// Reads a file and a stream of the same bytes, which take different paths through the importer.
+fn both(text: &[u8]) -> [Result<FlightLog, ImportError>; 2] {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(text).unwrap();
+    [
+        open(file.path(), &JobControl::default()),
+        import(text, &JobControl::default()),
+    ]
+}
+
+/// A slow reader that shares nothing with the importer.
+fn reference(text: &[u8]) -> (Vec<(i64, [f64; 4], u64)>, usize) {
+    let mut rows = Vec::new();
+    let mut reversals = 0;
+    let mut previous = i64::MIN;
+    for (line, text) in (1..).zip(text.split(|&byte| byte == b'\n')).skip(1) {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .buffer_capacity(256)
+            .trim(csv::Trim::All)
+            .from_reader(text.trim_ascii());
+        let Some(record) = reader.records().next().map(Result::unwrap) else {
+            continue;
+        };
+        let time = record[0].parse().unwrap();
+        let values = std::array::from_fn(|slot| record[slot + 1].parse().unwrap());
+        reversals += usize::from(time < previous);
+        previous = time;
+        rows.push((time, values, line));
+    }
+    rows.sort_by_key(|row| (row.0, row.2));
+    rows.dedup_by_key(|row| row.0);
+    (rows, reversals)
+}
+
+fn assert_matches(log: &FlightLog, text: &[u8]) {
+    let (rows, reversals) = reference(text);
+    assert_eq!(log.report().time_reversals, reversals);
+    assert_eq!(log.len(), rows.len());
+    for (index, (time, values, line)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            (log.times()[index], u64::from(log.line(index))),
+            (time, line)
+        );
+        for (channel, value) in Channel::ALL.into_iter().zip(values) {
+            assert_eq!(
+                log.channel(channel)[index].to_bits(),
+                value.to_bits(),
+                "line {line}"
+            );
+        }
+    }
+}
+
+fn number() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => (-1e4f64..1e4, 0usize..9).prop_map(|(value, places)| format!("{value:.places$}")),
+        2 => (-1e9f64..1e9).prop_map(|value| value.to_string()),
+        1 => (-1e9f64..1e9).prop_map(|value| format!("{value:e}")),
+        1 => prop::sample::select(vec![
+            "0", "-0", "-0.0", "+1.5", "5.", ".5", "1000000000", "-1000000000.000",
+            "0.1000000000000000055511151231257827", "00000000000000000012.5",
+        ]).prop_map(str::to_owned),
+        1 => (-1e3f64..1e3).prop_map(|value| format!(" {value}\t")),
+        1 => (-1e3f64..1e3).prop_map(|value| format!("\"{value}\"")),
+    ]
+}
+
+fn table() -> impl Strategy<Value = String> {
+    let time = prop_oneof![
+        6 => (-50i64..50).prop_map(|time| time.to_string()),
+        2 => any::<i64>().prop_map(|time| time.to_string()),
+        1 => (0i64..50).prop_map(|time| format!("+{time}")),
+    ];
+    let end = prop::sample::select(vec!["\n", "\n", "\n", "\r\n", "\n\n"]);
+    let row = (time, prop::array::uniform4(number()), end);
+    (prop::collection::vec(row, 0..80), any::<bool>()).prop_map(|(rows, is_terminated)| {
+        let mut text = HEADER.to_owned();
+        for (time, values, end) in rows {
+            text.push_str(&format!("{time},{}{end}", values.join(",")));
+        }
+        text.truncate(if is_terminated {
+            text.len()
+        } else {
+            text.trim_end().len()
+        });
+        text
+    })
+}
+
+proptest! {
+    #[test]
+    fn both_import_paths_match_an_independent_reader(text in table()) {
+        for log in both(text.as_bytes()) {
+            assert_matches(&log.unwrap(), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn damaged_files_fail_the_same_way_on_both_paths(
+        text in table(),
+        damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+    ) {
+        let mut bytes = text.into_bytes();
+        for (at, byte) in damage {
+            let at = at.index(bytes.len());
+            bytes[at] = byte;
+        }
+        let [file, stream] = both(&bytes).map(|result| match result {
+            Ok(log) => Ok((log.times().to_vec(), lines(&log), log.report().clone())),
+            Err(error) => Err(error.to_string()),
+        });
+        prop_assert_eq!(file, stream);
+    }
+}
+
+/// Large enough for many blocks, with every irregularity near and away from their edges.
+#[test]
+fn a_file_of_many_blocks_matches_an_independent_reader() {
+    let mut text = HEADER.to_owned();
+    for row in 0..60_000_i64 {
+        let time = match row % 1000 {
+            7 => row - 5,
+            8 => row - 1,
+            _ => row,
+        };
+        let value = (row * 7919 % 100_003) as f64 / 97.0;
+        let end = if row % 777 == 0 { "\r\n\n \n" } else { "\n" };
+        text.push_str(&format!("{time},{value},{value:.3},-{value:.1},{row}{end}"));
+    }
+    for log in both(text.as_bytes()) {
+        let log = log.unwrap();
+        assert_matches(&log, text.as_bytes());
+        assert!(!log.report().unterminated);
+    }
+
+    let lines = text.lines().count();
+    for (row, expected) in [
+        ("9,9", "truncated"),
+        ("9,\"9,9,9,9", "quote"),
+        ("9,x,9,9,9", "east_m"),
+    ] {
+        let broken = format!("{text}{row}\n1,1,1,1,1\n");
+        for result in both(broken.as_bytes()) {
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains(&format!("Line {}", lines + 1)),
+                "{message}"
+            );
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+    let long = format!("{text}{}\n", "9".repeat(3_000_000));
+    for result in both(long.as_bytes()) {
+        let line = lines as u64 + 1;
+        assert!(matches!(result, Err(ImportError::LineTooLong { line: found }) if found == line));
+    }
 }

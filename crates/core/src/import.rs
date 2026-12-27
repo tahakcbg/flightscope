@@ -1,16 +1,21 @@
+use std::cmp::Ordering;
 use std::fs::File;
-use std::io::{self, Read};
-use std::num::IntErrorKind;
+use std::io::{self, ErrorKind, Read};
+use std::iter;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use csv::ByteRecord;
 use thiserror::Error;
 
-use crate::control::JobControl;
-use crate::log::{Channel, FlightLog, HEADER, TimeAnomaly, TimeAnomalyKind};
+use crate::control::{Cancelled, JobControl};
+use crate::log::{FlightLog, HEADER, ImportReport, TimeAnomaly, TimeAnomalyKind};
+use crate::marks::Marks;
+use crate::parallel;
+use crate::record::{MAX_LINE, check_header, is_blank, parse_block};
 
-pub const MAX_MAGNITUDE: f64 = 1e9;
-const QUOTED_VALUE_CHARS: usize = 32;
+const BLOCK: usize = 1 << 18;
+const SCAN_ROWS: usize = 1 << 16;
+const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -35,6 +40,10 @@ pub enum ImportError {
     Truncated { line: u64, found: usize },
     #[error("Line {line} has {found} fields, expected 5. Check for stray commas.")]
     ExtraFields { line: u64, found: usize },
+    #[error("Line {line} opens a quote that is not closed on the same line.")]
+    UnclosedQuote { line: u64 },
+    #[error("Line {line} is longer than {MAX_LINE} bytes. Check that this is a telemetry log.")]
+    LineTooLong { line: u64 },
     #[error("Line {line} has no value for {column}. Fill in the cell or remove the record.")]
     MissingCell { line: u64, column: &'static str },
     #[error("Line {line} has time_ms \"{value}\", which is not a whole number of milliseconds.")]
@@ -68,239 +77,447 @@ pub enum ImportError {
     Cancelled,
 }
 
-struct MonitoredReader<'a, R> {
-    inner: R,
-    control: &'a JobControl,
-    last_byte: Option<u8>,
-    bytes: u64,
-}
-
-impl<R: Read> Read for MonitoredReader<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.control.is_cancelled() {
-            return Err(io::Error::other("cancelled"));
-        }
-        let count = self.inner.read(buffer)?;
-        if let Some(&byte) = buffer[..count].last() {
-            self.last_byte = Some(byte);
-        }
-        self.bytes += count as u64;
-        self.control.advance(count);
-        Ok(count)
+impl From<Cancelled> for ImportError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
     }
 }
 
 pub fn open(path: &Path, control: &JobControl) -> Result<FlightLog, ImportError> {
-    let file = File::open(path).map_err(|source| ImportError::Open {
+    let failed = |source| ImportError::Open {
         path: path.to_owned(),
         source,
-    })?;
-    let mut log = import(file, control)?;
+    };
+    let file = File::open(path).map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    let parallel = if metadata.is_file() {
+        import_blocks(
+            |buffer, offset| read_at(&file, buffer, offset),
+            metadata.len(),
+            control,
+        )?
+    } else {
+        None
+    };
+    let mut log = match parallel {
+        Some(log) => log,
+        None => import(file, control)?,
+    };
     log.source = Some(path.to_owned());
     Ok(log)
 }
 
-pub fn import<R: Read>(reader: R, control: &JobControl) -> Result<FlightLog, ImportError> {
-    let mut csv = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .terminator(csv::Terminator::Any(b'\n'))
-        .buffer_capacity(1 << 16)
-        .from_reader(MonitoredReader {
-            inner: reader,
-            control,
-            last_byte: None,
-            bytes: 0,
-        });
-    let mut record = ByteRecord::new();
-    if !read_record(&mut csv, &mut record, control)? {
-        return Err(ImportError::MissingHeader);
-    }
-    check_header(&record)?;
-
-    let mut log = FlightLog::default();
-    while read_record(&mut csv, &mut record, control)? {
-        if record.len() == 1 && record[0].trim_ascii().is_empty() {
-            continue;
-        }
-        let line = line_of_last_record(&csv);
-        let (time_ms, values) = parse_record(&record, line)?;
-        let line = u32::try_from(line).map_err(|_| ImportError::TooManyLines)?;
-        if log.times.last().is_some_and(|&previous| time_ms < previous) {
-            log.report.record(TimeAnomaly {
-                time_ms,
-                line,
-                kind: TimeAnomalyKind::Reversal,
-            });
-        }
-        log.push(time_ms, values, line);
-    }
-    log.report.input_rows = log.len();
-    log.report.unterminated = !log.is_empty() && csv.get_ref().last_byte != Some(b'\n');
-
-    if log.report.time_reversals > 0 {
-        sort_by_time(&mut log);
-    }
-    if control.is_cancelled() {
-        return Err(ImportError::Cancelled);
-    }
-    collapse_repeated_times(&mut log);
-    log.shrink_to_fit();
-    Ok(log)
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
 }
 
-fn read_record<R: Read>(
-    csv: &mut csv::Reader<R>,
-    record: &mut ByteRecord,
-    control: &JobControl,
-) -> Result<bool, ImportError> {
-    csv.read_byte_record(record).map_err(|error| {
-        if control.is_cancelled() {
-            return ImportError::Cancelled;
+#[cfg(windows)]
+fn read_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buffer.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, buffer, offset) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                buffer = &mut buffer[count..];
+                offset += count as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        ImportError::Read {
-            line: csv.position().line(),
-            source: error.into(),
-        }
-    })
-}
-
-fn line_of_last_record<R: Read>(csv: &csv::Reader<MonitoredReader<'_, R>>) -> u64 {
-    let position = csv.position();
-    let reader = csv.get_ref();
-    let newline_consumed = position.byte() < reader.bytes || reader.last_byte == Some(b'\n');
-    position.line() - u64::from(newline_consumed)
-}
-
-fn check_header(record: &ByteRecord) -> Result<(), ImportError> {
-    for (position, (expected, found)) in HEADER.into_iter().zip(record).enumerate() {
-        if found.trim_ascii() != expected.as_bytes() {
-            return Err(ImportError::Header {
-                position: position + 1,
-                expected,
-                found: excerpt(found),
-            });
-        }
-    }
-    if record.len() != HEADER.len() {
-        return Err(ImportError::HeaderWidth {
-            found: record.len(),
-        });
     }
     Ok(())
 }
 
-fn parse_record(record: &ByteRecord, line: u64) -> Result<(i64, [f64; 4]), ImportError> {
-    let found = record.len();
-    if found < HEADER.len() {
-        return Err(ImportError::Truncated { line, found });
-    }
-    if found > HEADER.len() {
-        return Err(ImportError::ExtraFields { line, found });
-    }
-    let time_ms = parse_time(record[0].trim_ascii(), line)?;
-    let mut values = [0.0; 4];
-    for channel in Channel::ALL {
-        let slot = channel as usize;
-        values[slot] = parse_value(record[slot + 1].trim_ascii(), channel, line)?;
-    }
-    Ok((time_ms, values))
-}
-
-fn parse_time(field: &[u8], line: u64) -> Result<i64, ImportError> {
-    if field.is_empty() {
-        return Err(ImportError::MissingCell {
-            line,
-            column: HEADER[0],
-        });
-    }
-    let invalid = || ImportError::InvalidTime {
-        line,
-        value: excerpt(field),
-    };
-    let text = std::str::from_utf8(field).map_err(|_| invalid())?;
-    text.parse::<i64>().map_err(|error| match error.kind() {
-        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => ImportError::TimeOverflow {
-            line,
-            value: excerpt(field),
-        },
-        _ => invalid(),
-    })
-}
-
-fn parse_value(field: &[u8], channel: Channel, line: u64) -> Result<f64, ImportError> {
-    let column = channel.column_name();
-    if field.is_empty() {
-        return Err(ImportError::MissingCell { line, column });
-    }
-    let value = std::str::from_utf8(field)
-        .ok()
-        .and_then(|text| text.parse::<f64>().ok())
-        .ok_or_else(|| ImportError::InvalidNumber {
-            line,
-            column,
-            value: excerpt(field),
-        })?;
-    if !value.is_finite() {
-        return Err(ImportError::NonFinite {
-            line,
-            column,
-            value: excerpt(field),
-        });
-    }
-    if value.abs() > MAX_MAGNITUDE {
-        return Err(ImportError::Magnitude {
-            line,
-            column,
-            value: excerpt(field),
-        });
-    }
-    Ok(value)
-}
-
-fn excerpt(field: &[u8]) -> String {
-    let head = &field[..field.len().min(QUOTED_VALUE_CHARS * 4)];
-    let text = String::from_utf8_lossy(head);
-    let mut excerpt: String = text
-        .chars()
-        .take(QUOTED_VALUE_CHARS)
-        .flat_map(char::escape_debug)
-        .collect();
-    if text.chars().nth(QUOTED_VALUE_CHARS).is_some() {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
-fn sort_by_time(log: &mut FlightLog) {
-    let mut order: Vec<u32> = (0..log.len() as u32).collect();
-    order.sort_by_key(|&row| log.times[row as usize]);
-    log.times = gather(&log.times, &order);
-    for column in &mut log.channels {
-        *column = gather(column, &order);
-    }
-    log.lines = gather(&log.lines, &order);
-}
-
-fn gather<T: Copy>(column: &[T], order: &[u32]) -> Vec<T> {
-    order.iter().map(|&row| column[row as usize]).collect()
-}
-
-fn collapse_repeated_times(log: &mut FlightLog) {
-    if log.is_empty() {
-        return;
-    }
-    let mut kept = 0;
-    for row in 1..log.len() {
-        if log.times[row] != log.times[kept] {
-            kept += 1;
-            if kept != row {
-                log.copy_row(row, kept);
-            }
-            continue;
+/// Reads any stream from start to end with bounded buffers.
+pub fn import<R: Read>(mut reader: R, control: &JobControl) -> Result<FlightLog, ImportError> {
+    let mut log = FlightLog::default();
+    let mut buffer = vec![0; BLOCK];
+    let mut filled = 0;
+    let mut next_line = 1;
+    let mut has_header = false;
+    let mut last_byte = None;
+    let mut marks = Marks::default();
+    loop {
+        if filled == buffer.len() {
+            return Err(ImportError::LineTooLong { line: next_line });
         }
-        let kept_line = log.lines[kept];
-        let kind = if log.same_values(kept, row) {
+        let count = match reader.read(&mut buffer[filled..]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(source) => {
+                control.checkpoint()?;
+                return Err(ImportError::Read {
+                    line: next_line,
+                    source,
+                });
+            }
+        };
+        control.checkpoint()?;
+        control.advance(count);
+        let fresh = &buffer[filled..filled + count];
+        last_byte = fresh.last().copied().or(last_byte);
+        let is_end = count == 0;
+        let newline = fresh.iter().rposition(|&byte| byte == b'\n');
+        let complete = match newline {
+            _ if is_end => filled,
+            Some(newline) => filled + newline + 1,
+            None => 0,
+        };
+        filled += count;
+
+        let mut body = 0;
+        if !has_header && let Some(header) = Header::find(&buffer[..complete], next_line)? {
+            has_header = true;
+            next_line = header.next_line;
+            body = header.end;
+        }
+        if has_header {
+            let block = &buffer[body..complete];
+            parse_block(block, next_line, &mut marks, |(time_ms, values), line| {
+                log.push(time_ms, values, line);
+            })?;
+            next_line += count_newlines(block);
+        }
+        if is_end {
+            break;
+        }
+        if has_header {
+            buffer.copy_within(complete..filled, 0);
+            filled -= complete;
+        }
+    }
+    if !has_header {
+        return Err(ImportError::MissingHeader);
+    }
+    log.report.unterminated = !log.is_empty() && last_byte != Some(b'\n');
+    settle(&mut log, control)?;
+    Ok(log)
+}
+
+/// Reads a file of known length with one thread per core. Each block is read twice: once to
+/// count its lines, which fixes where its rows go, and once to parse them in place. Returns
+/// `None` when the layout is unusual enough to need the sequential reader.
+fn import_blocks(
+    read_at: impl Fn(&mut [u8], u64) -> io::Result<()> + Sync,
+    length: u64,
+    control: &JobControl,
+) -> Result<Option<FlightLog>, ImportError> {
+    let mut head = vec![0; length.min(BLOCK as u64) as usize];
+    let failed = |line| move |source| ImportError::Read { line, source };
+    read_at(&mut head, 0).map_err(failed(1))?;
+    let Some(header) = Header::find(&head, 1)? else {
+        return Ok(None);
+    };
+    drop(head);
+    control.advance(header.end);
+
+    let blocks: Vec<Range<u64>> =
+        iter::successors(Some(header.end as u64), |start| Some(start + BLOCK as u64))
+            .take_while(|&start| start < length)
+            .map(|start| start..length.min(start + BLOCK as u64))
+            .collect();
+    let load = |buffer: &mut Vec<u8>, range: &Range<u64>| {
+        buffer.resize((range.end - range.start) as usize, 0);
+        read_at(buffer, range.start)
+    };
+    let surveys = parallel::map(blocks.clone(), Vec::new, |buffer, range| {
+        control.checkpoint()?;
+        Ok::<_, ImportError>(load(buffer, &range).map(|()| Survey::of(buffer)))
+    });
+
+    let mut regions = Vec::with_capacity(blocks.len());
+    let mut region = Region {
+        bytes: header.end as u64..length,
+        first_line: header.next_line,
+        lines: 0,
+    };
+    let mut ends_with_newline = true;
+    for (block, survey) in blocks.iter().zip(surveys) {
+        let survey = survey?.map_err(failed(region.first_line + region.lines))?;
+        ends_with_newline = survey.ends_with_newline;
+        if let Some(newline) = survey.first_newline
+            && block.start > region.bytes.start
+        {
+            let start = block.start + newline as u64 + 1;
+            region.bytes.end = start;
+            region.lines += 1;
+            let next = Region {
+                bytes: start..length,
+                first_line: region.first_line + region.lines,
+                lines: survey.newlines - 1,
+            };
+            regions.push(std::mem::replace(&mut region, next));
+        } else {
+            region.lines += survey.newlines;
+        }
+    }
+    region.lines += u64::from(!ends_with_newline);
+    regions.push(region);
+    if regions
+        .iter()
+        .any(|region| region.len() > (BLOCK + MAX_LINE) as u64)
+    {
+        return Ok(None);
+    }
+
+    let rows: u64 = regions.iter().map(|region| region.lines).sum();
+    let rows = u32::try_from(rows).map_err(|_| ImportError::TooManyLines)? as usize;
+    let mut log = FlightLog::zeroed(rows);
+    let mut unfilled = log.rows_mut();
+    let tasks = regions
+        .iter()
+        .map(|region| (region, unfilled.take(region.lines as usize)))
+        .collect();
+    let filled = parallel::map(
+        tasks,
+        <(Vec<u8>, Marks)>::default,
+        |(buffer, marks), (region, mut rows)| {
+            control.checkpoint()?;
+            load(buffer, &region.bytes).map_err(failed(region.first_line))?;
+            let mut count = 0;
+            parse_block(
+                buffer,
+                region.first_line,
+                marks,
+                |(time_ms, values), line| {
+                    rows.set(count, time_ms, values, line);
+                    count += 1;
+                },
+            )?;
+            control.advance(buffer.len());
+            Ok::<_, ImportError>(count)
+        },
+    );
+
+    let mut kept = Vec::with_capacity(regions.len());
+    let mut start = 0;
+    for (region, count) in regions.iter().zip(filled) {
+        kept.push(start..start + count?);
+        start += region.lines as usize;
+    }
+    if kept.iter().map(Range::len).sum::<usize>() < rows {
+        keep_ranges(&mut log, &kept);
+    }
+    log.report.unterminated = !log.is_empty() && !ends_with_newline;
+    settle(&mut log, control)?;
+    Ok(Some(log))
+}
+
+struct Header {
+    end: usize,
+    next_line: u64,
+}
+
+impl Header {
+    fn find(text: &[u8], first_line: u64) -> Result<Option<Self>, ImportError> {
+        let mut start = if text.starts_with(BYTE_ORDER_MARK) {
+            BYTE_ORDER_MARK.len()
+        } else {
+            0
+        };
+        for (line, text) in (first_line..).zip(text[start..].split_inclusive(|&byte| byte == b'\n'))
+        {
+            start += text.len();
+            if is_blank(text) {
+                continue;
+            }
+            if text.len() > MAX_LINE {
+                return Err(ImportError::LineTooLong { line });
+            }
+            check_header(text, line)?;
+            return Ok(Some(Self {
+                end: start,
+                next_line: line + 1,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+struct Survey {
+    newlines: u64,
+    first_newline: Option<usize>,
+    ends_with_newline: bool,
+}
+
+impl Survey {
+    fn of(block: &[u8]) -> Self {
+        Self {
+            newlines: count_newlines(block),
+            first_newline: block.iter().position(|&byte| byte == b'\n'),
+            ends_with_newline: block.last() == Some(&b'\n'),
+        }
+    }
+}
+
+struct Region {
+    bytes: Range<u64>,
+    first_line: u64,
+    lines: u64,
+}
+
+impl Region {
+    fn len(&self) -> u64 {
+        self.bytes.end - self.bytes.start
+    }
+}
+
+fn count_newlines(text: &[u8]) -> u64 {
+    text.chunks(255)
+        .map(|chunk| {
+            u64::from(
+                chunk
+                    .iter()
+                    .map(|&byte| u8::from(byte == b'\n'))
+                    .sum::<u8>(),
+            )
+        })
+        .sum()
+}
+
+/// Sorts the rows by time, keeps the first of each repeated time and fills in the report.
+fn settle(log: &mut FlightLog, control: &JobControl) -> Result<(), ImportError> {
+    log.report.input_rows = log.len();
+    let mut order = TimeOrder::of(&log.times);
+    control.checkpoint()?;
+    if order.reversals > 0 {
+        log.report.time_reversals = order.reversals;
+        log.report.anomalies = order
+            .first_reversals
+            .iter()
+            .map(|&row| TimeAnomaly {
+                time_ms: log.times[row as usize],
+                line: log.lines[row as usize],
+                kind: TimeAnomalyKind::Reversal,
+            })
+            .collect();
+        sort_by_time(log, &order, control)?;
+        control.checkpoint()?;
+        order = TimeOrder::of(&log.times);
+    }
+    if !order.repeats.is_empty() {
+        collapse_repeated_times(log, &order.repeats);
+    }
+    log.shrink_to_fit();
+    control.checkpoint()?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct TimeOrder {
+    reversals: usize,
+    last_reversal: usize,
+    first_reversals: Vec<u32>,
+    repeats: Vec<u32>,
+}
+
+impl TimeOrder {
+    fn of(times: &[i64]) -> Self {
+        let starts = (0..times.len().saturating_sub(1))
+            .step_by(SCAN_ROWS)
+            .collect();
+        let parts = parallel::map(
+            starts,
+            || (),
+            |(), start| {
+                let end = times.len().min(start + SCAN_ROWS + 1);
+                Self::scan(&times[start..end], start)
+            },
+        );
+        let mut order = Self::default();
+        for mut part in parts {
+            let room = ImportReport::MAX_LISTED_ANOMALIES - order.first_reversals.len();
+            part.first_reversals.truncate(room);
+            order.first_reversals.append(&mut part.first_reversals);
+            if part.reversals > 0 {
+                order.reversals += part.reversals;
+                order.last_reversal = part.last_reversal;
+            }
+            order.repeats.append(&mut part.repeats);
+        }
+        order
+    }
+
+    fn scan(times: &[i64], offset: usize) -> Self {
+        let mut order = Self::default();
+        if times.is_sorted_by(|earlier, later| earlier < later) {
+            return order;
+        }
+        for (row, pair) in (offset as u32 + 1..).zip(times.windows(2)) {
+            match pair[1].cmp(&pair[0]) {
+                Ordering::Less => {
+                    order.reversals += 1;
+                    order.last_reversal = row as usize;
+                    if order.first_reversals.len() < ImportReport::MAX_LISTED_ANOMALIES {
+                        order.first_reversals.push(row);
+                    }
+                }
+                Ordering::Equal => order.repeats.push(row),
+                Ordering::Greater => {}
+            }
+        }
+        order
+    }
+}
+
+fn sort_by_time(
+    log: &mut FlightLog,
+    found: &TimeOrder,
+    control: &JobControl,
+) -> Result<(), ImportError> {
+    let first = found.first_reversals.first().map_or(0, |&row| row as usize);
+    let window = unsorted_window(&log.times, first..found.last_reversal);
+    let mut order: Vec<(i64, u32)> = window
+        .clone()
+        .map(|row| (log.times[row], row as u32))
+        .collect();
+    let pieces = order.chunks_mut(SCAN_ROWS).collect();
+    parallel::map(
+        pieces,
+        || (),
+        |(), piece: &mut [(i64, u32)]| piece.sort_unstable(),
+    );
+    control.checkpoint()?;
+    order.sort();
+    control.checkpoint()?;
+    log.each_column(
+        |times| gather(times, window.clone(), &order),
+        |values| gather(values, window.clone(), &order),
+        |lines| gather(lines, window.clone(), &order),
+    );
+    Ok(())
+}
+
+/// The smallest range that has to be sorted, given the first and last row earlier than the one
+/// before it. Everything outside is already in its place.
+fn unsorted_window(times: &[i64], reversals: Range<usize>) -> Range<usize> {
+    let (head, rest) = times.split_at(reversals.start);
+    let (middle, tail) = rest.split_at(reversals.end - reversals.start);
+    let lowest = middle.iter().chain(tail.first()).min().copied();
+    let highest = head.last().into_iter().chain(middle).max().copied();
+    let start = head.partition_point(|&time| lowest.is_none_or(|lowest| time <= lowest));
+    let end = tail.partition_point(|&time| highest.is_none_or(|highest| time < highest));
+    start..reversals.end + end
+}
+
+fn gather<T: Copy>(column: &mut [T], window: Range<usize>, order: &[(i64, u32)]) {
+    let sorted: Vec<T> = order.iter().map(|&(_, row)| column[row as usize]).collect();
+    column[window].copy_from_slice(&sorted);
+}
+
+fn collapse_repeated_times(log: &mut FlightLog, repeats: &[u32]) {
+    let mut kept = Vec::with_capacity(repeats.len() + 1);
+    let mut kept_row = 0;
+    let mut start = 0;
+    for &repeat in repeats {
+        let row = repeat as usize;
+        if start < row {
+            kept_row = row - 1;
+            kept.push(start..row);
+        }
+        start = row + 1;
+        let kept_line = log.lines[kept_row];
+        let kind = if log.same_values(kept_row, row) {
             TimeAnomalyKind::Duplicate { kept_line }
         } else {
             TimeAnomalyKind::Conflict { kept_line }
@@ -311,5 +528,25 @@ fn collapse_repeated_times(log: &mut FlightLog) {
             kind,
         });
     }
-    log.truncate(kept + 1);
+    kept.push(start..log.len());
+    keep_ranges(log, &kept);
+}
+
+fn keep_ranges(log: &mut FlightLog, kept: &[Range<usize>]) {
+    log.each_column(
+        |times| compact(times, kept),
+        |values| compact(values, kept),
+        |lines| compact(lines, kept),
+    );
+}
+
+fn compact<T: Copy>(column: &mut Vec<T>, kept: &[Range<usize>]) {
+    let mut end = 0;
+    for range in kept {
+        if range.start != end {
+            column.copy_within(range.clone(), end);
+        }
+        end += range.len();
+    }
+    column.truncate(end);
 }

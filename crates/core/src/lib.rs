@@ -5,10 +5,13 @@ pub mod export;
 pub mod flight;
 pub mod import;
 pub mod log;
+mod marks;
+pub mod parallel;
 pub mod playback;
+mod record;
 pub mod reduce;
 
-pub use control::JobControl;
+pub use control::{Cancelled, JobControl};
 pub use export::{ExportError, ExportSummary, export_interval};
 pub use flight::{Estimate, Flight, Gap, GapThreshold, Reading};
 pub use import::{ImportError, import, open};
