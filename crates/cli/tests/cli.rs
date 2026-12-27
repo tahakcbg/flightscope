@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -155,4 +156,71 @@ fn failures_exit_with_an_explanation() {
         run(&["inspect", FIXTURE, "--sample"]).status.code(),
         Some(2)
     );
+}
+
+fn hourly(folder: &Path, rows: i64) -> std::path::PathBuf {
+    let mut csv = "time_ms,east_m,north_m,altitude_m,speed_mps\n".to_owned();
+    for row in 0..rows {
+        csv.push_str(&format!("{},0,0,0,0\n", row * 3_600_000));
+    }
+    let path = folder.join("hourly.csv");
+    fs::write(&path, csv).unwrap();
+    path
+}
+
+#[test]
+fn json_lists_every_gap_in_order_with_sorted_keys() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = hourly(folder.path(), 20_000);
+    let text = stdout(&["inspect", text(&path), "--json", "--at", "1", "--at", "0"]);
+    let report: Value = serde_json::from_str(&text).unwrap();
+    let gaps = report["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 19_999);
+    for (ordinal, gap) in gaps.iter().enumerate() {
+        assert_eq!(gap["left_ms"], ordinal * 3_600_000);
+        assert_eq!(gap["estimated_missing_samples"], Value::Null);
+    }
+    assert_eq!(report["queries"][0]["status"], "gap");
+    assert_eq!(report["queries"][1]["status"], "observed");
+    assert_eq!(text, serde_json::to_string_pretty(&report).unwrap() + "\n");
+}
+
+#[test]
+fn json_describes_empty_and_extreme_recordings() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("log.csv");
+    let header = "time_ms,east_m,north_m,altitude_m,speed_mps\n";
+    fs::write(&path, header).unwrap();
+    let report: Value = serde_json::from_str(&stdout(&["inspect", text(&path), "--json"])).unwrap();
+    assert_eq!(report["first_ms"], Value::Null);
+    assert_eq!(report["gaps"], Value::Array(Vec::new()));
+
+    fs::write(
+        &path,
+        format!("{header}{},0,0,0,0\n{},0,0,0,0\n", i64::MIN, i64::MAX),
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&stdout(&["inspect", text(&path), "--json"])).unwrap();
+    assert_eq!(report["gaps"][0]["left_ms"], i64::MIN);
+    assert_eq!(report["median_interval_ms"], u64::MAX);
+}
+
+#[test]
+fn a_reader_that_leaves_early_is_not_an_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = hourly(folder.path(), 50_000);
+    for format in [&["--json"][..], &[]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_flightscope-cli"))
+            .args(["inspect", text(&path)])
+            .args(format)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut start = [0; 100];
+        child.stdout.take().unwrap().read_exact(&mut start).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stderr(&output), "");
+    }
 }

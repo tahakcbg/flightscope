@@ -1,43 +1,56 @@
 use std::io::{self, Write};
 
 use flightscope_core::{Estimate, Flight, Reading, Sample, TimeAnomaly, TimeAnomalyKind};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Value, json};
 
-pub fn json(flight: &Flight, times: &[i64]) -> Value {
+/// Writes one document without holding it in memory, however many gaps there are.
+pub fn json(flight: &Flight, times: &[i64], out: &mut impl Write) -> io::Result<()> {
     let log = flight.log();
     let report = log.report();
     let bounds = log.bounds();
-    let gaps: Vec<Value> = (0..flight.gap_count())
-        .filter_map(|ordinal| flight.gap(ordinal))
-        .map(|gap| {
-            json!({
-                "left_ms": gap.left_ms,
-                "right_ms": gap.right_ms,
-                "estimated_missing_samples": flight.missing_samples(&gap),
+    let gaps = || {
+        (0..flight.gap_count())
+            .filter_map(|ordinal| flight.gap(ordinal))
+            .map(|gap| {
+                json!({
+                    "left_ms": gap.left_ms,
+                    "right_ms": gap.right_ms,
+                    "estimated_missing_samples": flight.missing_samples(&gap),
+                })
             })
-        })
-        .collect();
-    let anomalies: Vec<Value> = report.anomalies.iter().map(anomaly_json).collect();
-    let queries: Vec<Value> = times
-        .iter()
-        .map(|&time_ms| query_json(flight, time_ms))
-        .collect();
-    json!({
-        "input_rows": report.input_rows,
-        "unique_samples": log.len(),
-        "duplicate_rows": report.duplicate_rows,
-        "conflicting_rows": report.conflicting_rows,
-        "adjacent_time_reversals": report.time_reversals,
-        "final_newline_missing": report.unterminated,
-        "first_ms": bounds.map(|(first, _)| first),
-        "last_ms": bounds.map(|(_, last)| last),
-        "median_interval_ms": flight.median_interval_ms(),
-        "gap_threshold_ms": flight.threshold().as_millis(),
-        "gaps": gaps,
-        "anomalies": anomalies,
-        "anomalies_not_listed": report.anomaly_count() - report.anomalies.len(),
-        "queries": queries,
-    })
+    };
+    let mut writer = serde_json::Serializer::pretty(&mut *out);
+    let mut map = writer.serialize_map(None)?;
+    map.serialize_entry("adjacent_time_reversals", &report.time_reversals)?;
+    map.serialize_entry(
+        "anomalies",
+        &List(|| report.anomalies.iter().map(anomaly_json)),
+    )?;
+    let unlisted = report.anomaly_count() - report.anomalies.len();
+    map.serialize_entry("anomalies_not_listed", &unlisted)?;
+    map.serialize_entry("conflicting_rows", &report.conflicting_rows)?;
+    map.serialize_entry("duplicate_rows", &report.duplicate_rows)?;
+    map.serialize_entry("final_newline_missing", &report.unterminated)?;
+    map.serialize_entry("first_ms", &bounds.map(|(first, _)| first))?;
+    map.serialize_entry("gap_threshold_ms", &flight.threshold().as_millis())?;
+    map.serialize_entry("gaps", &List(gaps))?;
+    map.serialize_entry("input_rows", &report.input_rows)?;
+    map.serialize_entry("last_ms", &bounds.map(|(_, last)| last))?;
+    map.serialize_entry("median_interval_ms", &flight.median_interval_ms())?;
+    let queries = || times.iter().map(|&time_ms| query_json(flight, time_ms));
+    map.serialize_entry("queries", &List(queries))?;
+    map.serialize_entry("unique_samples", &log.len())?;
+    map.end()?;
+    writeln!(out)
+}
+
+struct List<F>(F);
+
+impl<I: Iterator<Item = Value>, F: Fn() -> I> Serialize for List<F> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq((self.0)())
+    }
 }
 
 fn anomaly_json(anomaly: &TimeAnomaly) -> Value {

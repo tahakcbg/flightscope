@@ -3,7 +3,7 @@
 mod inspect;
 
 use std::error::Error;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -110,14 +110,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
-    let mut stdout = io::stdout().lock();
+    let mut stdout = BufWriter::new(io::stdout().lock());
     match cli.command {
         Command::Inspect { input, at, json } => {
             let flight = input.load()?;
             if json {
-                serde_json::to_writer_pretty(&mut stdout, &inspect::json(&flight, &at))
-                    .map_err(io::Error::from)?;
-                writeln!(stdout)?;
+                inspect::json(&flight, &at, &mut stdout)?;
             } else {
                 inspect::text(&flight, &at, &mut stdout)?;
             }
@@ -141,6 +139,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             )?;
         }
     }
+    stdout.flush()?;
     Ok(())
 }
 
