@@ -11,7 +11,7 @@ use flightscope::buffers::RouteBuffers;
 use flightscope::camera::Camera;
 use flightscope::recording::{Recording, Source};
 use flightscope::route::{Layer, Route};
-use flightscope::scene::{Coloring, PIXEL_ERROR, SceneRenderer, SceneView};
+use flightscope::scene::{Coloring, PIXEL_ERROR, Place, SceneRenderer, SceneView};
 use flightscope_core::log::HEADER;
 use flightscope_core::{ExportError, GapThreshold, ImportError, JobControl, export_interval};
 use glam::{Vec2, Vec3};
@@ -233,6 +233,9 @@ fn main() -> Outcome<()> {
         state: &state,
         recording: &recording,
         buffers,
+        selection: None,
+        coloring: Coloring::Flown,
+        scale: [0.0, 1.0],
     };
     let orbit = |camera: &mut Camera, _: usize| camera.orbit(0.01, 0.0);
     let pan = |camera: &mut Camera, frame: usize| {
@@ -247,6 +250,24 @@ fn main() -> Outcome<()> {
     bench.frames("gpu_pan40", near, PIXEL_ERROR, pan)?;
     bench.frames("gpu_zooming", overview, PIXEL_ERROR, zoom)?;
     bench.frames("gpu_every_sample", overview, 0.0, orbit)?;
+    if route.len() > 2 {
+        let place = |played: usize| -> Place { (played as u32, route.position(played)) };
+        let third = route.len() / 3;
+        let selected = Bench {
+            selection: Some([place(third), place(2 * third)]),
+            ..bench
+        };
+        selected.styled_frames("interval", overview, orbit)?;
+        for (name, coloring) in [("altitude", Coloring::Altitude), ("speed", Coloring::Speed)] {
+            let scale = recording.scale(coloring).map(|value| value as f32);
+            let colored = Bench {
+                coloring,
+                scale,
+                ..bench
+            };
+            colored.styled_frames(name, overview, orbit)?;
+        }
+    }
     let header = tempfile::NamedTempFile::new()?;
     std::fs::write(&header, HEADER.join(","))?;
     let empty = Recording::load(
@@ -273,9 +294,51 @@ struct Bench<'a> {
     state: &'a RenderState,
     recording: &'a Recording,
     buffers: &'a RouteBuffers,
+    selection: Option<[Place; 2]>,
+    coloring: Coloring,
+    scale: [f32; 2],
 }
 
 impl Bench<'_> {
+    /// Times the first frame, which uploads what the style needs, apart from the ones after it.
+    fn styled_frames(
+        &self,
+        name: &str,
+        camera: Camera,
+        change: impl Fn(&mut Camera, usize),
+    ) -> Outcome<()> {
+        let route = &self.recording.route;
+        let view = self.view(camera, 0, PIXEL_ERROR);
+        let device = &self.state.device;
+        let prepared = try_repeat(1, || {
+            self.buffers
+                .prepare(device, &self.recording.flight, route, &view);
+            device.poll(wgpu::PollType::wait_indefinitely())
+        })?;
+        self.report.times(&format!("prepare_{name}"), prepared);
+        self.frames(&format!("gpu_{name}"), camera, PIXEL_ERROR, change)
+    }
+
+    fn view(&self, camera: Camera, played: usize, pixel_error: f32) -> SceneView {
+        let route = &self.recording.route;
+        SceneView {
+            camera,
+            size: SIZE,
+            pixels_per_point: 1.0,
+            played: played as u32,
+            playhead: if route.is_empty() {
+                Vec3::ZERO
+            } else {
+                route.position(played)
+            },
+            grid_step: 20.0,
+            pixel_error,
+            selection: self.selection,
+            coloring: self.coloring,
+            scale: self.scale,
+        }
+    }
+
     /// Times from submitting a frame until the GPU has finished it, and encoding separately.
     fn frames(
         &self,
@@ -293,22 +356,7 @@ impl Bench<'_> {
             change(&mut camera, frame);
             let measured = frame.saturating_sub(WARMUP);
             let played = last * measured / (FRAMES - 1);
-            let view = SceneView {
-                camera,
-                size: SIZE,
-                pixels_per_point: 1.0,
-                played: played as u32,
-                playhead: if route.is_empty() {
-                    Vec3::ZERO
-                } else {
-                    route.position(played)
-                },
-                grid_step: 20.0,
-                pixel_error,
-                selection: None,
-                coloring: Coloring::Flown,
-                scale: [0.0, 1.0],
-            };
+            let view = self.view(camera, played, pixel_error);
             let (device, queue) = (&self.state.device, &self.state.queue);
             let started = Instant::now();
             let mut encoder = device.create_command_encoder(&Default::default());

@@ -8,14 +8,19 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use eframe::egui::{self, vec2};
 use flightscope::recording::{CameraMove, Preset, Source};
+use flightscope::scene::Coloring;
 use flightscope::{Action, FlightScope};
 use flightscope_core::GapThreshold;
 
+const STALL_MS: f64 = 250.0;
 const FULL_SIZE: Step = Step::Size(1920.0, 1080.0);
 
 #[derive(Parser)]
 #[command(about = "Drive the real window for screenshots and timing")]
 struct Cli {
+    /// Where to place the window, to choose a display.
+    #[arg(long, num_args = 2, value_names = ["X", "Y"], allow_negative_numbers = true)]
+    at: Option<Vec<f32>>,
     #[command(subcommand)]
     mode: Mode,
 }
@@ -36,6 +41,11 @@ enum Mode {
     Frames {
         file: PathBuf,
         #[arg(long, default_value_t = 600)]
+        frames: usize,
+    },
+    /// Time between frames during playback while you drag an edge of the window.
+    Drag {
+        #[arg(long, default_value_t = 2000)]
         frames: usize,
     },
     /// Time from opening a file until it is on screen.
@@ -62,16 +72,21 @@ enum Motion {
     Resize,
     Reindex,
     ResizeAndReindex,
+    Scrub,
+    ZoomTime,
+    Gaps,
+    Hover,
 }
 
 enum Step {
     Size(f32, f32),
-    Open(Option<PathBuf>),
+    Open(Source),
     Loaded,
     Do(Action),
     Settle(usize),
     Shoot(PathBuf),
     Play(f64),
+    Stop,
     Time {
         name: &'static str,
         frames: usize,
@@ -104,16 +119,22 @@ struct Probe {
     playing: Option<Playing>,
     waited: usize,
     drawn: Arc<AtomicUsize>,
+    pointer: Option<egui::Pos2>,
 }
 
 fn main() -> eframe::Result {
     let started = Instant::now();
-    let steps = script(Cli::parse().mode);
+    let cli = Cli::parse();
+    let steps = script(cli.mode);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("FlightScope probe")
+        .with_inner_size([1440.0, 900.0])
+        .with_active(true);
+    if let Some(&[x, y]) = cli.at.as_deref() {
+        viewport = viewport.with_position([x, y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("FlightScope probe")
-            .with_inner_size([1440.0, 900.0])
-            .with_active(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -132,6 +153,7 @@ fn main() -> eframe::Result {
                 playing: None,
                 waited: 0,
                 drawn: Arc::default(),
+                pointer: None,
             }))
         }),
     )
@@ -145,7 +167,7 @@ fn script(mode: Mode) -> Vec<Step> {
             sparse,
         } => screenshots(&folder, large, sparse),
         Mode::Start { file } => vec![
-            Step::Open(Some(file)),
+            Step::Open(Source::File(file)),
             Step::Loaded,
             Step::ReportLoads,
             Step::Close,
@@ -158,7 +180,7 @@ fn script(mode: Mode) -> Vec<Step> {
             };
             vec![
                 FULL_SIZE,
-                Step::Open(Some(file)),
+                Step::Open(Source::File(file)),
                 Step::Loaded,
                 Step::Settle(60),
                 Step::Play(1.0),
@@ -170,16 +192,42 @@ fn script(mode: Mode) -> Vec<Step> {
                 time("playback 1000x and zoom", Motion::Zoom),
                 time("playback 1000x and reindexing", Motion::Reindex),
                 Step::Settle(30),
+                time("playback 1000x and zooming the plots", Motion::ZoomTime),
+                time("playback 1000x and hovering", Motion::Hover),
+                Step::Do(Action::Color(Coloring::Altitude)),
+                Step::Settle(30),
+                time("playback 1000x by altitude and orbit", Motion::Orbit),
+                Step::Do(Action::Color(Coloring::Speed)),
+                Step::Settle(30),
+                time("playback 1000x by speed and orbit", Motion::Orbit),
+                Step::Do(Action::Color(Coloring::Flown)),
+                Step::Stop,
+                time("scrubbing", Motion::Scrub),
+                time("going from gap to gap", Motion::Gaps),
+                Step::Play(1000.0),
+                Step::Settle(30),
                 time("playback 1000x and resizing", Motion::Resize),
                 time("reindexing while resizing", Motion::ResizeAndReindex),
                 Step::Close,
             ]
         }
+        Mode::Drag { frames } => vec![
+            Step::Open(Source::Demo),
+            Step::Loaded,
+            Step::Play(1.0),
+            Step::Settle(30),
+            Step::Time {
+                name: "dragging by hand",
+                frames,
+                motion: Motion::Still,
+            },
+            Step::Close,
+        ],
         Mode::Loading { file, repeats } => {
             let mut steps = vec![FULL_SIZE, Step::Settle(60)];
             for _ in 0..repeats {
                 steps.extend([
-                    Step::Open(Some(file.clone())),
+                    Step::Open(Source::File(file.clone())),
                     Step::Loaded,
                     Step::Settle(10),
                 ]);
@@ -188,7 +236,7 @@ fn script(mode: Mode) -> Vec<Step> {
             steps
         }
         Mode::Idle { seconds } => vec![
-            Step::Open(None),
+            Step::Open(Source::Sample),
             Step::Loaded,
             Step::Settle(60),
             Step::Idle(Duration::from_secs(seconds)),
@@ -203,27 +251,32 @@ fn tour() -> Vec<Step> {
         motion: Motion::Still,
     };
     vec![
-        Step::Open(None),
+        hold(120),
+        Step::Open(Source::Demo),
         Step::Loaded,
         hold(90),
-        Step::Play(2.0),
-        hold(240),
+        Step::Play(16.0),
+        hold(180),
         Step::Move {
             frames: 240,
             motion: Motion::Orbit,
         },
-        Step::Do(Action::TogglePlayback),
-        Step::Do(Action::Seek(19_000)),
-        hold(60),
+        Step::Stop,
+        Step::Do(Action::Seek(170_000)),
+        hold(150),
         Step::Do(Action::LastValid),
         hold(90),
-        Step::Do(Action::Seek(22_500)),
-        hold(120),
         Step::Do(Action::FirstRecovered),
         hold(90),
-        Step::Do(Action::ZoomTimeAtCursor(6.0)),
+        Step::Do(Action::Select(96_000, 131_000)),
         hold(120),
+        Step::Do(Action::ZoomToSelection),
+        hold(90),
         Step::Do(Action::ShowAll),
+        Step::Do(Action::ClearSelection),
+        Step::Do(Action::Color(Coloring::Altitude)),
+        hold(120),
+        Step::Do(Action::Color(Coloring::Flown)),
         Step::Do(Action::Frame(Preset::TopDown)),
         hold(120),
         Step::Close,
@@ -240,51 +293,59 @@ fn screenshots(
         Step::Size(1440.0, 900.0),
         Step::Settle(8),
         shoot("empty"),
-        Step::Open(None),
+        Step::Open(Source::Demo),
         Step::Loaded,
+        Step::Do(Action::Seek(118_000)),
         Step::Settle(8),
-        shoot("sample-start"),
-        Step::Do(Action::Seek(22_500)),
+        shoot("demo"),
+        Step::Do(Action::Seek(170_000)),
         Step::Settle(4),
-        shoot("sample-gap"),
+        shoot("demo-gap"),
         Step::Do(Action::FirstRecovered),
         Step::Settle(4),
-        shoot("sample-recovered"),
+        shoot("demo-recovered"),
+        Step::Do(Action::Select(96_000, 131_000)),
+        Step::Do(Action::Seek(110_000)),
+        Step::Settle(4),
+        shoot("demo-interval"),
+        Step::Do(Action::ClearSelection),
+        Step::Do(Action::Frame(Preset::TopDown)),
+        Step::Settle(4),
+        shoot("demo-top-down"),
+        Step::Do(Action::Frame(Preset::Overview)),
+        Step::Do(Action::Color(Coloring::Speed)),
+        Step::Settle(4),
+        shoot("demo-speed"),
+        Step::Do(Action::Color(Coloring::Flown)),
+        Step::Do(Action::ToggleHelp),
+        Step::Settle(8),
+        shoot("shortcuts"),
+        Step::Do(Action::ToggleHelp),
+        Step::Open(Source::Sample),
+        Step::Loaded,
+        Step::Do(Action::Seek(42_000)),
+        Step::Settle(8),
+        shoot("sample"),
         Step::Do(Action::Seek(35_050)),
         Step::Do(Action::ZoomTimeAtCursor(20.0)),
         Step::Settle(4),
         shoot("sample-estimated"),
-        Step::Do(Action::ShowAll),
-        Step::Do(Action::Select(18_000, 27_000)),
-        Step::Do(Action::Frame(Preset::TopDown)),
-        Step::Settle(4),
-        shoot("sample-top-down"),
-        Step::Do(Action::Frame(Preset::Overview)),
-        Step::Do(Action::MoveCamera(CameraMove::Orbit {
-            yaw: 0.9,
-            pitch: -0.35,
-        })),
-        Step::Do(Action::MoveCamera(CameraMove::Zoom(1.8))),
-        Step::Do(Action::ToggleHelp),
-        Step::Settle(4),
-        shoot("shortcuts"),
-        Step::Do(Action::ToggleHelp),
-        Step::Do(Action::ClearSelection),
-        Step::Do(Action::Frame(Preset::Overview)),
+        Step::Open(Source::Demo),
+        Step::Loaded,
         Step::Size(960.0, 640.0),
+        Step::Do(Action::Seek(170_000)),
         Step::Settle(12),
         shoot("compact"),
-        Step::Do(Action::Seek(22_500)),
         Step::Size(1920.0, 1000.0),
         Step::Settle(12),
         shoot("wide"),
-        Step::Open(Some("does-not-exist.csv".into())),
+        Step::Open(Source::File("does-not-exist.csv".into())),
         Step::Settle(8),
         shoot("error"),
     ];
     if let Some(sparse) = sparse {
         steps.extend([
-            Step::Open(Some(sparse)),
+            Step::Open(Source::File(sparse)),
             Step::Loaded,
             Step::Settle(12),
             shoot("sparse"),
@@ -294,7 +355,7 @@ fn screenshots(
         steps.extend([
             Step::Size(1440.0, 900.0),
             Step::Settle(8),
-            Step::Open(Some(large)),
+            Step::Open(Source::File(large)),
             shoot("loading"),
             Step::Loaded,
             Step::Settle(12),
@@ -361,10 +422,9 @@ impl Probe {
             Step::Size(width, height) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(width, height)));
             }
-            Step::Open(path) => {
+            Step::Open(source) => {
                 self.opened = Instant::now();
-                self.app
-                    .open(ctx, path.map_or(Source::Sample, Source::File));
+                self.app.open(ctx, source);
             }
             Step::Loaded if self.app.is_busy() => self.steps.push_front(Step::Loaded),
             Step::Loaded => {
@@ -404,6 +464,11 @@ impl Probe {
                     from_ms: 0,
                     since: Instant::now(),
                 });
+            }
+            Step::Stop => {
+                if self.playing.take().is_some() {
+                    self.app.queue(Action::TogglePlayback);
+                }
             }
             Step::Move { frames, motion } => {
                 self.animate(ctx, motion);
@@ -461,25 +526,28 @@ impl Probe {
             });
             return;
         }
-        let Some(playing) = &self.playing else {
-            fail("nothing was playing");
-        };
-        let recorded = (cursor - playing.from_ms) as f64;
-        let speed = recorded / milliseconds(now - playing.since);
-        if (speed / playing.speed - 1.0).abs() > 0.05 {
-            fail(&format!("{name} ran at {speed:.3}x"));
-        }
+        let speed = self.playing.as_ref().map_or(0.0, |playing| {
+            (cursor - playing.from_ms) as f64 / milliseconds(now - playing.since)
+        });
+        let stalls = self.intervals.iter().filter(|ms| **ms > STALL_MS).count();
         let size = ctx.content_rect().size() * ctx.pixels_per_point();
         println!(
-            "{{\"op\":\"{name}\",\"surface\":[{},{}],\"speed\":{speed:.3},\"interval_ms\":{},\"cpu_ms\":{}}}",
+            "{{\"op\":\"{name}\",\"surface\":[{},{}],\"speed\":{speed:.3},\"stalls\":{stalls},\"interval_ms\":{},\"cpu_ms\":{}}}",
             size.x,
             size.y,
             quantiles(&mut self.intervals),
             quantiles(&mut self.cpu),
         );
+        if let Some(playing) = &self.playing
+            && (speed / playing.speed - 1.0).abs() > 0.05
+        {
+            fail(&format!("{name} ran at {speed:.3}x"));
+        }
         self.previous = None;
         self.intervals.clear();
         self.cpu.clear();
+        self.pointer = None;
+        self.app.queue(Action::ShowAll);
         self.app.queue(Action::Frame(Preset::Overview));
     }
 
@@ -496,6 +564,27 @@ impl Probe {
             let side = 120.0 - (count % 240).abs_diff(120) as f32;
             let size = vec2(1200.0 + side * 3.0, 760.0 + side);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        let sweep = 1.0 - (count % 240).abs_diff(120) as f32 / 120.0;
+        match motion {
+            Motion::Scrub => {
+                let bounds = self.app.session().and_then(|s| s.recording.log().bounds());
+                let (start, end) = bounds.unwrap_or_default();
+                let along = ((end - start) as f64 * f64::from(sweep)) as i64;
+                self.app.queue(Action::Seek(start + along));
+            }
+            Motion::ZoomTime => {
+                let factor = if is_first_half { 1.06 } else { 1.0 / 1.06 };
+                self.app.queue(Action::ZoomTimeAtCursor(factor));
+            }
+            Motion::Gaps => self.app.queue(Action::NextGap),
+            Motion::Hover => {
+                let area = ctx.content_rect();
+                let across = area.width() * 0.7 * sweep;
+                let down = area.height() * if is_first_half { 0.35 } else { 0.7 };
+                self.pointer = Some(area.min + vec2(40.0 + across, down));
+            }
+            _ => {}
         }
         let change = match motion {
             Motion::Orbit => CameraMove::Orbit {
@@ -547,6 +636,9 @@ impl eframe::App for Probe {
                     | egui::Event::MouseWheel { .. }
             )
         });
+        input
+            .events
+            .extend(self.pointer.map(egui::Event::PointerMoved));
     }
 
     fn on_exit(&mut self) {
