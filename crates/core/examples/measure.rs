@@ -1,88 +1,223 @@
 use std::error::Error;
+use std::fs::{self, File};
 use std::hint::black_box;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use flightscope_core::{
-    Channel, Flight, GapThreshold, JobControl, Pyramid, TimeWindow, Trace, open,
+    Channel, Flight, GapThreshold, JobControl, Pyramid, TimeWindow, Trace, export_interval, open,
+    parallel,
 };
+use serde_json::json;
 
-const IMPORTS: usize = 10;
-const SEEKS: usize = 100_000;
+const BATCH: usize = 256;
+const BATCHES: usize = 2_000;
 const WINDOWS: usize = 2_000;
+const COLUMNS: usize = 1_500;
+const BYTES_PER_ROW: usize = 44;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let path: PathBuf = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: measure <file.csv>")?
+    let mut args = std::env::args_os().skip(1);
+    let path: PathBuf = args
+        .next()
+        .ok_or("usage: measure <file.csv> [repeats]")?
         .into();
-    let mut imports = Vec::new();
-    let mut indexes = Vec::new();
-    let mut pyramids = Vec::new();
-    let mut newest = None;
-    for _ in 0..IMPORTS {
-        drop(newest.take());
+    let repeats: usize = match args.next() {
+        Some(repeats) => repeats.to_string_lossy().parse()?,
+        None => 20,
+    };
+    let control = JobControl::default();
+    let report = Report {
+        data: path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+    };
+
+    let folder = tempfile::tempdir_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut uncached = Vec::new();
+    for copy in 0..repeats.min(5) {
+        let copy = folder.path().join(format!("{copy}.csv"));
+        fs::copy(&path, &copy)?;
         let started = Instant::now();
-        let log = Arc::new(open(&path, &JobControl::default())?);
-        imports.push(started.elapsed());
-        let started = Instant::now();
-        let flight = Flight::new(Arc::clone(&log), GapThreshold::default());
-        indexes.push(started.elapsed());
-        let started = Instant::now();
-        let pyramid = Pyramid::new(log.channel(Channel::Altitude));
-        pyramids.push(started.elapsed());
-        newest = Some((flight, pyramid));
+        black_box(open(&copy, &control)?);
+        uncached.push(micros(started));
+        fs::remove_file(copy)?;
     }
-    let (flight, pyramid) = newest.ok_or("no import ran")?;
-    let (first, last) = flight.log().bounds().ok_or("the log has no samples")?;
-    println!("rows read       {}", flight.log().report().input_rows);
-    println!("unique samples  {}", flight.log().len());
-    println!("gaps            {}", flight.gap_count());
+    report.times("import a fresh copy", uncached);
+
+    let log = Arc::new(open(&path, &control)?);
+    let (first, last) = log.bounds().ok_or("the log has no samples")?;
+    report.times("import", time(repeats, || open(&path, &control)));
+    let bytes = fs::metadata(&path)?.len() as usize;
+    let rows = log.report().input_rows;
+    report.times(
+        "floor: read the file once",
+        time(repeats, || read_only(&path, bytes)),
+    );
+    report.times(
+        "floor: write the columns once",
+        time(repeats, || touch(rows * BYTES_PER_ROW)),
+    );
+
+    let threshold = GapThreshold::default();
+    report.times(
+        "index gaps",
+        time(repeats, || Flight::new(Arc::clone(&log), threshold)),
+    );
+    let flight = Flight::new(Arc::clone(&log), threshold);
+    let values = log.channel(Channel::Altitude);
+    report.times("build one pyramid", time(repeats, || Pyramid::new(values)));
+    let pyramid = Pyramid::new(values);
 
     let mut random = Xorshift(0x9e37_79b9_7f4a_7c15);
-    let mut time = || first.saturating_add_unsigned(random.next() % (first.abs_diff(last) + 1));
-    let seeks = (0..SEEKS)
-        .map(|_| {
-            let target = time();
-            let started = Instant::now();
+    let span = first.abs_diff(last);
+    let mut any_time = || {
+        let offset = random.next();
+        first.saturating_add_unsigned(span.checked_add(1).map_or(offset, |span| offset % span))
+    };
+    let targets: Vec<i64> = (0..BATCH * BATCHES).map(|_| any_time()).collect();
+    let per_call = |work: &dyn Fn(i64)| {
+        targets
+            .chunks(BATCH)
+            .map(|batch| {
+                let started = Instant::now();
+                batch.iter().for_each(|&target| work(target));
+                micros(started) / BATCH as f64
+            })
+            .collect()
+    };
+    report.times(
+        "locate and interpolate",
+        per_call(&|target| {
             black_box(flight.estimate(black_box(target)));
-            started.elapsed()
-        })
-        .collect();
-    let values = flight.log().channel(Channel::Altitude);
-    let mut trace = Trace::default();
-    let windows = (0..WINDOWS)
-        .map(|_| {
-            let (a, b) = (time(), time());
-            let window = TimeWindow {
-                start_ms: a.min(b),
-                end_ms: a.max(b),
-            };
-            let started = Instant::now();
-            trace.rebuild(&flight, values, &pyramid, window, 1500);
-            started.elapsed()
-        })
-        .collect();
+        }),
+    );
+    report.times(
+        "floor: one random sample",
+        per_call(&|target| {
+            let index = first.abs_diff(target) as usize % log.len();
+            black_box(log.sample(index));
+        }),
+    );
 
-    report("parse and sort", imports);
-    report("index gaps", indexes);
-    report("build pyramid", pyramids);
-    report("seek", seeks);
-    report("reduce 1500 px", windows);
+    let mut trace = Trace::default();
+    let mut reduce = |window| {
+        trace.rebuild(&flight, values, &pyramid, window, COLUMNS);
+        black_box(trace.point_count())
+    };
+    let full = TimeWindow {
+        start_ms: first,
+        end_ms: last,
+    };
+    report.times("reduce the whole plot", time(WINDOWS, || reduce(full)));
+    let mut windows = (0..WINDOWS).map(|_| {
+        let (a, b) = (any_time(), any_time());
+        TimeWindow {
+            start_ms: a.min(b),
+            end_ms: a.max(b),
+        }
+    });
+    report.times(
+        "reduce a random window",
+        time(WINDOWS, || windows.next().map(&mut reduce)),
+    );
+
+    let target = folder.path().join("export.csv");
+    report.times(
+        "export everything",
+        time(repeats.min(5), || {
+            export_interval(&log, (first, last), &target, &control)
+        }),
+    );
+
+    println!(
+        "{}",
+        json!({
+            "data": report.data,
+            "op": "size",
+            "file_bytes": bytes,
+            "rows": rows,
+            "samples": log.len(),
+            "gaps": flight.gap_count(),
+        })
+    );
     Ok(())
 }
 
-fn report(name: &str, mut samples: Vec<Duration>) {
-    samples.sort_unstable();
-    let at = |fraction: f64| samples[((samples.len() - 1) as f64 * fraction).round() as usize];
-    println!(
-        "{name:<15} n={:<7} p50 {:>10.3?}  p95 {:>10.3?}  max {:>10.3?}",
-        samples.len(),
-        at(0.5),
-        at(0.95),
-        at(1.0)
+fn read_only(path: &Path, bytes: usize) -> std::io::Result<()> {
+    let threads = std::thread::available_parallelism()?.get();
+    let share = bytes.div_ceil(threads) as u64;
+    parallel::map(
+        (0..threads as u64).collect(),
+        || vec![0; 1 << 18],
+        |buffer: &mut Vec<u8>, part| {
+            let mut file = File::open(path)?;
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(part * share))?;
+            let mut file = file.take(share);
+            while file.read(buffer)? > 0 {}
+            Ok(())
+        },
+    )
+    .into_iter()
+    .collect()
+}
+
+fn touch(bytes: usize) -> Vec<u8> {
+    let mut memory = vec![0; bytes];
+    parallel::map(
+        memory.chunks_mut(1 << 18).collect(),
+        || (),
+        |(), part: &mut [u8]| part.fill(1),
     );
+    memory
+}
+
+fn micros(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1e6
+}
+
+/// Times each call and drops its result outside the measured span.
+fn time<T>(count: usize, mut work: impl FnMut() -> T) -> Vec<f64> {
+    (0..count)
+        .map(|_| {
+            let started = Instant::now();
+            let result = black_box(work());
+            let elapsed = micros(started);
+            drop(result);
+            elapsed
+        })
+        .collect()
+}
+
+struct Report {
+    data: String,
+}
+
+impl Report {
+    fn times(&self, op: &str, mut times: Vec<f64>) {
+        times.sort_by(f64::total_cmp);
+        let at = |share: f64| {
+            let rank = ((times.len() - 1) as f64 * share).round() as usize;
+            (times[rank] * 1e4).round() / 1e4
+        };
+        println!(
+            "{}",
+            json!({
+                "data": self.data,
+                "op": op,
+                "n": times.len(),
+                "min_us": at(0.0),
+                "p50_us": at(0.5),
+                "p95_us": at(0.95),
+                "p99_us": at(0.99),
+                "max_us": at(1.0),
+            })
+        );
+    }
 }
 
 struct Xorshift(u64);
