@@ -139,6 +139,24 @@ proptest! {
 }
 
 #[test]
+fn isolated_samples_are_reduced_to_the_lowest_and_highest_of_a_column() {
+    let samples: Vec<(i64, f64)> = (0..100_000)
+        .map(|i| (i * 1_000, (i as f64 * 0.02).sin()))
+        .collect();
+    let flight = flight(&samples, 11);
+    let runs = reduce(&flight, full_window(&flight), 300);
+    let values = flight.log().channel(Channel::Altitude);
+    let inside = &runs[1..runs.len() - 1];
+    assert!(runs.iter().all(|run| run.len() == 1));
+    assert!(inside.len() <= 600);
+    assert!(
+        inside
+            .iter()
+            .all(|run| values[run[0] as usize].abs() > 0.99)
+    );
+}
+
+#[test]
 fn a_one_sample_spike_survives_every_width() {
     let mut samples: Vec<(i64, f64)> = (0..100_000).map(|i| (i * 100, 50.0)).collect();
     samples[73_219].1 = 90.0;

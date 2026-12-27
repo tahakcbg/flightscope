@@ -227,6 +227,7 @@ impl Trace {
                 flight,
                 values,
                 pyramid,
+                window: first..end,
                 trace: self,
             };
             let mut start = first;
@@ -261,6 +262,7 @@ struct ColumnReducer<'a> {
     flight: &'a Flight,
     values: &'a [f64],
     pyramid: &'a Pyramid,
+    window: Range<usize>,
     trace: &'a mut Trace,
 }
 
@@ -274,16 +276,29 @@ impl ColumnReducer<'_> {
         if first_gap == end_gap {
             self.push_connected(samples);
         } else {
-            let lead_end = gaps[first_gap] as usize + 1;
-            let trail_start = gaps[end_gap - 1] as usize + 1;
-            self.push_connected(samples.start..lead_end);
-            self.trace.close_run();
-            self.push_isolated_extrema(lead_end..trail_start);
-            self.push_connected(trail_start..samples.end);
+            let mut inner = gaps[first_gap] as usize + 1..gaps[end_gap - 1] as usize + 1;
+            if samples.start != self.window.start && self.is_isolated(samples.start) {
+                inner.start = samples.start;
+            } else {
+                self.push_connected(samples.start..inner.start);
+                self.trace.close_run();
+            }
+            let trail = inner.end..samples.end;
+            if samples.end != self.window.end && self.is_isolated(last) {
+                inner.end = samples.end;
+            }
+            self.push_isolated_extrema(inner.clone());
+            if inner.end == trail.start {
+                self.push_connected(trail);
+            }
         }
         if !self.flight.is_connected(last) {
             self.trace.close_run();
         }
+    }
+
+    fn is_isolated(&self, index: usize) -> bool {
+        !self.flight.is_connected(index) && (index == 0 || !self.flight.is_connected(index - 1))
     }
 
     fn push_connected(&mut self, samples: Range<usize>) {
