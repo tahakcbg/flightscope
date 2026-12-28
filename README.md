@@ -79,7 +79,6 @@ This file repeats one smooth lap, which suits the simplified levels. Irregular l
 - A file that changes during the import is rejected, so stop the recorder before opening its log.
 - On an external display, resizing the window can freeze it for a second at a time. See [known problem](docs/performance.md#known-problem).
 - A program that is killed during an export leaves a `.flightscope-*.partial` file behind.
-- On Linux the accessibility layer depends on `zbus` 5, which has a known denial of service, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724): another program on the same session bus can make this one stop answering screen readers. The fix is in `zbus` 6.9, which AccessKit does not support yet. Until that changes, `cargo deny` fails, and with it the last step of `sh scripts/check` and the dependency job in CI.
 - There is no signed installer.
 
 ## Development
