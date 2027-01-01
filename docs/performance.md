@@ -12,7 +12,7 @@
 | File cache | Warm. The file was read before each run |
 | Date | 27 December 2026 |
 
-The machine was in normal use with other programs open, not isolated. Single results vary by a tenth or so between runs.
+The machine was in normal use with other programs open, so single results vary by a tenth or so between runs.
 
 ## One million samples
 
@@ -57,11 +57,11 @@ The main file repeats one smooth lap, which suits the simplified levels. Other s
 
 What got slower, or did not get faster:
 
-- **A new gap threshold** takes up to twice as long on loops and five times as long on repeated times, because it now builds levels that hide repeated stretches. It runs on a worker thread and the window keeps its frame rate meanwhile.
-- **Building the route** alone is slower for the same reason. Loading as a whole is faster, because parsing saves more.
-- **Drawing a random walk** in the overview takes as long as before. Nothing in it repeats or lies on a line, so there is little to leave out.
-- **Picking** in the overview has a p95 of 255 µs against a median of 458 ns, since a pointer beside the route has to rule out more of it. On extreme values, picking while zoomed in went from 4.6 to 9.9 ms.
-- **Isolated samples** in the overview still take 15 ms of GPU time for one million and 43 ms for five million, so the largest of these logs do not reach 60 frames per second while the camera moves.
+- A new gap threshold takes up to twice as long on loops and five times as long on repeated times, because it now builds levels that hide repeated stretches. It runs on a worker thread and the window keeps its frame rate meanwhile.
+- Building the route alone is slower for the same reason. Loading as a whole is faster, because parsing saves more.
+- Drawing a random walk in the overview takes as long as before. Nothing in it repeats or lies on a line, so there is little to leave out.
+- Picking in the overview has a p95 of 255 µs against a median of 458 ns, since a pointer beside the route has to rule out more of it. On extreme values, picking while zoomed in went from 4.6 to 9.9 ms.
+- Isolated samples in the overview still take 15 ms of GPU time for one million and 43 ms for five million, so the largest of these logs do not reach 60 frames per second while the camera moves.
 
 ## Cancelling
 
@@ -87,13 +87,13 @@ Time between frames in the real window with vsync on, playing one million sample
 | 3024 x 1702 px, 2x, 120 Hz | playback | 600 | 8.34 ms | 12.52 ms | 24.89 ms | 2.60 ms | 3.97 ms |
 | 3024 x 1702 px, 2x, 120 Hz | playback and orbit | 600 | 8.35 ms | 12.34 ms | 20.12 ms | 2.66 ms | 3.83 ms |
 
-The display sets the pace before and after, so frames are not faster. CPU time per frame did not improve either. Most of it is spent by egui on text and shapes. What the work above buys is that larger and less regular logs keep the same pace.
+Frames are no faster than before, because they are tied to the refresh rate of the display. CPU time per frame did not improve either, and egui spends most of it on text and shapes. The gain is that larger and less regular logs now keep the same frame rate.
 
 A file is on screen 166 to 286 ms after the program starts, and 39 ms after it is opened in a running window (p50 of 20, p95 52 ms). In 10 s of idling the window drew no frames and used 0.01 s of processor time.
 
 ## Known problem
 
-While the probe resizes the window from code, macOS sometimes hands out no drawable for a second at a time, and the window freezes for that long. It depends on the display. On the built-in 120 Hz display, five runs had no such stall. On an external 79 Hz display, one run had 59 in 360 frames, with never more than 7.5 ms of work by the program in a frame, one was stopped after five minutes, and shorter ones had none. A shorter or longer frame queue and presenting without vsync did not reliably prevent it. The earlier versions and an empty eframe window do the same, so the cause is outside this code. It is not understood and not fixed. `probe drag` counts stalls while you resize by hand.
+While the probe resizes the window from code, macOS sometimes hands out no drawable for a second at a time, and the window freezes for that long. It depends on the display. On the built-in 120 Hz display, five runs had no such stall. On an external 79 Hz display, one run had 59 in 360 frames, with never more than 7.5 ms of work by the program in a frame, one was stopped after five minutes, and shorter ones had none. A shorter or longer frame queue and presenting without vsync did not reliably prevent it. The earlier versions and an empty eframe window do the same, so the cause is outside this code. I have not found it, and the problem remains. `probe drag` counts stalls while you resize by hand.
 
 ## Memory
 
@@ -126,7 +126,7 @@ Measured on 28 December 2026 on the same machine. The rows for `758289a` come fr
 | Dragging the time cursor | 600 | 8.28 ms | 12.64 ms | 2.36 ms | 3.89 ms |
 | Going from gap to gap | 600 | 8.31 ms | 12.57 ms | 2.28 ms | 4.37 ms |
 
-The display still sets the pace. With ten million samples of loops the interval is about 27 ms, as before, because the GPU has that much to draw.
+Frames are still tied to the display's refresh rate. With ten million samples of loops the interval is about 27 ms, as before, because the GPU has that much to draw.
 
 | GPU, one million rows, p50 | Repeated lap | Loops | Isolated samples |
 | --- | --- | --- | --- |

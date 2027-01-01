@@ -18,7 +18,7 @@ A byte order mark, quoted fields, spaces around values, blank lines and CRLF lin
 
 ## Import rules
 
-The source file is only read. Any malformed record rejects the whole file, because a silently skipped row would look like a gap. The error names the line and, for a bad cell, the column and value.
+FlightScope only reads the source file. Any malformed record rejects the whole file, because a silently skipped row would look like a gap. The error names the line and, for a bad cell, the column and value.
 
 Rows may arrive out of order. Each row earlier than the one above it is counted as a time reversal, then the rows are sorted by time.
 
@@ -30,7 +30,7 @@ A missing newline at the end of the file is reported, since it can mean that the
 
 An interval is a gap when it is strictly longer than the threshold, 500 ms by default. Both end samples stay valid.
 
-The median interval is a plain description of the file. It counts every interval, gaps included, and takes the upper middle one when their number is even.
+The median interval describes the file as it is. It counts every interval, gaps included, and takes the upper middle one when their number is even.
 
 The number of samples missing from a gap is an estimate and assumes that the recorder kept its rate. It is given only when that is plausible: at least eight connected intervals, of which the middle three quarters lie within 25% of their median. The 25% is rounded down to whole milliseconds, the resolution of the format. With a median of 4 to 7 ms an interval may be off by 1 ms, and below 4 ms by nothing, so a 400 Hz log that alternates between 2 and 3 ms has no estimate. Neither do irregular recordings, or recordings where every interval is a gap.
 

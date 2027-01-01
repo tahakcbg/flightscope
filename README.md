@@ -1,6 +1,6 @@
 # FlightScope
 
-FlightScope is a native desktop tool for inspecting recorded flight telemetry. It shows a CSV log as a 3D trajectory with synchronized altitude and speed plots, and it marks the intervals where nothing was recorded instead of drawing through them. It is written in Rust with wgpu and egui.
+FlightScope is a native desktop tool for looking through recorded flight telemetry. It draws a CSV log as a 3D trajectory with synchronized altitude and speed plots. Where nothing was recorded it marks the gap and leaves it empty, so you never mistake a drawn line for data. It is written in Rust with wgpu and egui.
 
 ![A survey flight coloured by speed, above its altitude and speed plots](docs/images/speed.png)
 
@@ -12,9 +12,9 @@ The pictures show the built-in demo flight, which is synthetic. A [ten-second re
 | --- | --- |
 | ![The cursor inside a gap: no aircraft, no values, both ends listed](docs/images/gap.png) | ![The first recovered sample: the aircraft is back](docs/images/recovered.png) |
 
-A gap is an interval longer than a threshold, 500 ms unless you change it. Inside one the aircraft disappears, the readings say `No data`, and both ends are listed with their values and line numbers. Amber is kept for missing data, including the warning that the last line may be cut short.
+A gap is an interval longer than a threshold, 500 ms unless you change it. Inside one the aircraft disappears, the readings say `No data`, and both ends are listed with their values and line numbers. Amber always means missing data, including the warning that the last line may be cut short.
 
-Between two connected samples the reading is a linear estimate, shown with a hollow circle and `~`. A filled circle is a measured sample. The arrow shows the direction of travel, worked out from the neighbouring samples. The log has no attitude, so it says nothing about where the nose points.
+Between two connected samples the reading is a linear estimate, shown with a hollow circle and `~`, while a filled circle is a measured sample. The arrow shows the direction of travel, worked out from the neighbouring samples. The log has no attitude, so FlightScope cannot tell you where the nose points.
 
 ## Run it
 
@@ -46,13 +46,13 @@ cargo run --locked --release -p flightscope-cli -- export flight.csv --from 1800
 | `flightscope-cli` | `inspect` and `export` on top of the core |
 | `flightscope` | The desktop viewer |
 
-**Data.** A log becomes one array per column, sorted by time. Repeated and reversed rows are counted and listed, never dropped silently. The file is parsed on all cores, and a malformed cell is reported with its line and column. Nothing is written to the source file, and exports replace a file only once they are complete.
+When you open a log, it becomes one array per column, sorted by time. Repeated and reversed rows are counted and listed, never dropped silently. The file is parsed on all cores, and a malformed cell is reported with its line and column. FlightScope never writes to the source file, and an export replaces a file only once it is complete.
 
-**Plots.** Every pixel column keeps its first, lowest, highest and last sample, found through a pyramid of extrema. A spike of one sample stays visible at any zoom, and no line crosses a gap.
+In the plots, every pixel column keeps its first, lowest, highest and last sample, found through a pyramid of extrema. That way a spike of one sample stays visible at any zoom, and no line crosses a gap.
 
-**3D view.** Route vertices are written straight into GPU buffers, and the vertex shader expands them into lines of constant width. A tree of bounding spheres skips what is off screen and finds the sample under the pointer. The simplified line stays within half a pixel of the recorded path, and repeated stretches are drawn once.
+For the 3D view, route vertices are written straight into GPU buffers, and the vertex shader expands them into lines of constant width. A tree of bounding spheres skips what is off screen and finds the sample under the pointer. The simplified line stays within half a pixel of the recorded path, and repeated stretches are drawn once.
 
-**Threads.** Import, export and indexing run on worker threads and can be cancelled. The open recording stays in place until its successor is complete.
+Import, export and indexing run on worker threads and can be cancelled. Your open recording stays in place until the new one is complete.
 
 [Architecture](docs/architecture.md) explains these decisions and what they cost.
 

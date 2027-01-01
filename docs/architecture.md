@@ -1,6 +1,6 @@
 # Architecture
 
-The boundary that matters is between the recorded data and everything that draws it. `flightscope-core` knows nothing of windows, GPUs or the event loop. It only borrows threads inside a call. The command line and the viewer are two clients of it, so every reading on screen can be checked without a display.
+Most of the structure follows from one decision: the recorded data is kept apart from everything that draws it. `flightscope-core` has no dependency on windows, GPUs or the event loop, and only borrows threads inside a call. The command line and the viewer both use it in the same way, so every reading on screen can be checked without a display.
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
 
 `FlightLog` keeps one contiguous array per column, sorted by time. A seek starts where the time would be if all samples were evenly spaced, doubles its steps outward until it has passed the time, and ends with a binary search between the last two steps. An even recording needs a few probes, and the worst case stays logarithmic. The gap index is the sorted list of samples that have a gap after them, so finding the next gap is a plain binary search.
 
-There is no index file on disk. A million rows parse in about 5 ms, so a cache would add a way to be stale and save little.
+There is no index file on disk. A million rows parse in about 5 ms, so a cache would save little and could go stale.
 
 A file is read in blocks of 256 KiB, shared out to one thread per core. Each block is read twice: first to count its lines, which fixes where its rows go, then to parse them straight into the shared columns. A plain sequential reader takes over when the header is not in the first block, when a line is too long for this scheme, or when a read fails early. Both readers must give the same result and name the same first error, and tests compare them.
 
@@ -66,7 +66,7 @@ Labels are drawn by egui on top. Each takes the free place around its point that
 
 Picking runs on the CPU and always returns a recorded sample. Where laps coincide it finds the one that is drawn, which is the earliest. The camera is framed from an outline of the route that is kept from the import, so resizing does not visit the samples.
 
-Loss of the window surface is handled by egui-wgpu, which reconfigures or recreates it. Loss of the GPU device itself is not recovered and needs a restart.
+If the window surface is lost, egui-wgpu reconfigures or recreates it. FlightScope does not recover from losing the GPU device itself, so you have to restart it.
 
 ## Time
 
