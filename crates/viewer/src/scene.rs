@@ -283,6 +283,8 @@ impl Targets {
             })
         };
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        // Both are discarded after the resolve, so tiled GPUs need no memory for them.
+        let transient = attachment | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
         let resolved = texture(
             "trajectory resolved",
             COLOR,
@@ -292,8 +294,8 @@ impl Targets {
         let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
         Self {
             size,
-            multisampled: view(&texture("trajectory color", COLOR, SAMPLES, attachment)),
-            depth: view(&texture("trajectory depth", DEPTH, SAMPLES, attachment)),
+            multisampled: view(&texture("trajectory color", COLOR, SAMPLES, transient)),
+            depth: view(&texture("trajectory depth", DEPTH, SAMPLES, transient)),
             resolved_view: view(&resolved),
             resolved,
         }
